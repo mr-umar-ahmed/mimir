@@ -61,8 +61,16 @@ def test_run_opencode_uses_shell_false_and_handles_missing_binary(tmp_path: Path
         seen["kwargs"] = kwargs
         return subprocess.CompletedProcess(args, 0, stdout='{"type":"text","text":"done"}\n', stderr="")
 
-    res = run_opencode(ws, "qwen2.5-coder:3b", "Build MVP", executable="opencode.cmd", runner=fake_run)
+    res = run_opencode(
+        ws,
+        "qwen2.5-coder:3b",
+        "Build MVP",
+        executable="opencode.cmd",
+        require_mutation=False,
+        runner=fake_run,
+    )
     assert res.succeeded is True
+    assert res.status == "ok"
     assert seen["kwargs"]["shell"] is False
     assert seen["kwargs"]["cwd"] == str(ws.resolve())
 
@@ -71,7 +79,110 @@ def test_run_opencode_uses_shell_false_and_handles_missing_binary(tmp_path: Path
 
     missing = run_opencode(ws, "qwen2.5-coder:3b", "Build MVP", executable="opencode.cmd", runner=missing_run)
     assert missing.succeeded is False
+    assert missing.status == "NOT_FOUND"
     assert "not found" in (missing.error or "").lower()
+
+
+def test_run_opencode_fails_with_no_workspace_mutation_on_text_only_output(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "SPEC.md").write_text("# Spec", encoding="utf-8")
+    fenced = json.dumps(
+        {
+            "type": "text",
+            "part": {
+                "text": '```json\n{"name":"write","arguments":{"path":"hello.py","content":"print(\\"hi\\")\\n"}}\n```'
+            },
+        }
+    )
+
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=f"{fenced}\n", stderr="")
+
+    res = run_opencode(ws, "qwen2.5-coder:3b", "Create hello.py", executable="opencode.cmd", runner=fake_run)
+    assert res.succeeded is False
+    assert res.status == "NO_WORKSPACE_MUTATION"
+    assert res.changed_files == []
+    assert not (ws / "hello.py").exists()
+    assert "NO_WORKSPACE_MUTATION" in (res.error or "")
+    assert "allow_fallback_writes" in (res.error or "")
+
+
+def test_run_opencode_tracks_created_and_modified_files_via_sha256(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "SPEC.md").write_text("# Unchanged", encoding="utf-8")
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    def fake_run(args, **kwargs):
+        (ws / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (ws / "sub").mkdir()
+        (ws / "sub" / "new.py").write_text("y = 3\n", encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, stdout='{"type":"step_finish"}\n', stderr="")
+
+    res = run_opencode(ws, "qwen2.5-coder:3b", "Update app", executable="opencode.cmd", runner=fake_run)
+    assert res.succeeded is True
+    assert res.status == "ok"
+    assert res.changed_files == ["app.py", "sub/new.py"]
+
+
+def test_run_opencode_applies_fallback_write_only_when_explicitly_enabled(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    fenced = json.dumps(
+        {
+            "type": "text",
+            "part": {
+                "text": '```json\n{"name":"write","arguments":{"path":"src/hello.py","content":"print(\\"ok\\")\\n"}}\n```'
+            },
+        }
+    )
+
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=f"{fenced}\n", stderr="")
+
+    res = run_opencode(
+        ws,
+        "qwen2.5-coder:3b",
+        "Create hello.py",
+        executable="opencode.cmd",
+        allow_fallback_writes=True,
+        runner=fake_run,
+    )
+    assert res.succeeded is True
+    assert res.status == "ok"
+    assert res.changed_files == ["src/hello.py"]
+    assert res.fallback_writes_applied == ["src/hello.py"]
+    assert (ws / "src" / "hello.py").read_text(encoding="utf-8") == 'print("ok")\n'
+
+
+@pytest.mark.parametrize(
+    "unsafe_path",
+    ["../escape.py", r"..\escape.py", r"C:\Windows\Temp\bad.py", "/etc/passwd", ".git/config", "CON.py", "a\x00b.py"],
+)
+def test_run_opencode_rejects_unsafe_fallback_write_paths(tmp_path: Path, unsafe_path: str) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    payload = json.dumps({"name": "write", "arguments": {"path": unsafe_path, "content": "pwned"}})
+    fenced = json.dumps({"type": "text", "part": {"text": f"```json\n{payload}\n```"}})
+
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=f"{fenced}\n", stderr="")
+
+    res = run_opencode(
+        ws,
+        "qwen2.5-coder:3b",
+        "Write bad path",
+        executable="opencode.cmd",
+        allow_fallback_writes=True,
+        runner=fake_run,
+    )
+    assert res.succeeded is False
+    assert res.status == "NO_WORKSPACE_MUTATION"
+    assert res.changed_files == []
+    assert res.fallback_writes_applied == []
+    assert len(res.fallback_writes_rejected) == 1
+    assert not (tmp_path / "escape.py").exists()
 
 
 def test_validate_semgrep_config_blocks_urls_and_injection(tmp_path: Path) -> None:
