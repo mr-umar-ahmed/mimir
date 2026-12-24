@@ -57,6 +57,11 @@ uvicorn orchestrator.main:app --host 127.0.0.1 --port 8787
 cd E:\PROJECTS\MIMIR\mimir\ui
 npm install
 npm run dev   # http://127.0.0.1:5173 (scoped CORS enabled)
+
+# 7. (Optional) Launch the Mimir Desktop Electron shell with embedded AI mini-browser
+cd E:\PROJECTS\MIMIR\mimir\desktop
+npm install
+npm run dev   # wraps http://127.0.0.1:5173; auto-starts FastAPI if not running
 ```
 
 ## API Workflow & Human-in-the-Loop Gates

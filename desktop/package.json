@@ -1,0 +1,20 @@
+{
+  "name": "mimir-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Local-first Electron desktop wrapper for Mimir with isolated AI mini-browser",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "npm run build && node --test tests/security.test.mjs",
+    "dev": "npm run build && cross-env MIMIR_DEV=1 electron .",
+    "start": "npm run build && electron ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "cross-env": "^7.0.3",
+    "electron": "^36.3.2",
+    "typescript": "^5.8.2"
+  }
+}

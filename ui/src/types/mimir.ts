@@ -34,6 +34,48 @@ export type ArtifactKey =
   | "phased_progress"
   | "ui_upgrade";
 
+export interface OptionalToolStatus {
+  name: string;
+  available: boolean;
+  path: string | null;
+  mode: string;
+  note: string;
+}
+
+export interface AiBrowserState {
+  visible: boolean;
+  url: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  loading: boolean;
+  error: string | null;
+}
+
+export interface MimirDesktopApi {
+  isElectron: boolean;
+  partition: string;
+  getBackendStatus: () => Promise<{
+    reachable: boolean;
+    managedByDesktop: boolean;
+    url: string;
+    pid: number | null;
+  }>;
+  showBrowser: (bounds: { x: number; y: number; width: number; height: number }) => Promise<AiBrowserState | null>;
+  hideBrowser: () => Promise<AiBrowserState | null>;
+  navigate: (url: string) => Promise<{ ok: boolean; error?: string; state?: AiBrowserState }>;
+  goBack: () => Promise<AiBrowserState | null>;
+  goForward: () => Promise<AiBrowserState | null>;
+  reload: () => Promise<AiBrowserState | null>;
+  getState: () => Promise<AiBrowserState | null>;
+  onStateChange: (listener: (state: AiBrowserState) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    mimirDesktop?: MimirDesktopApi;
+  }
+}
+
 export interface HealthStatus {
   status: string;
   ollama_reachable: boolean;
@@ -44,6 +86,7 @@ export interface HealthStatus {
   netlify?: string;
   netlify_available?: boolean;
   pr_agent_repo_present: boolean;
+  optional_tools?: OptionalToolStatus[];
 }
 
 export interface RunSummary {
