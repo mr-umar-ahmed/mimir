@@ -185,6 +185,46 @@ def test_run_opencode_rejects_unsafe_fallback_write_paths(tmp_path: Path, unsafe
     assert not (tmp_path / "escape.py").exists()
 
 
+def test_build_opencode_command_sanitizes_newlines_for_cmd_shims(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    cmd_args = build_opencode_command(
+        r"C:\npm\opencode.cmd",
+        "qwen2.5-coder:3b",
+        "# Title\nLine two\r\nLine three",
+        ws,
+    )
+    assert "\n" not in cmd_args[-1]
+    assert "\r" not in cmd_args[-1]
+    assert "# Title Line two Line three" == cmd_args[-1]
+
+    exe_args = build_opencode_command(
+        r"C:\npm\node_modules\@opencode\cli\bin\opencode.exe",
+        "qwen2.5-coder:3b",
+        "# Title\nLine two",
+        ws,
+    )
+    assert "\n" in exe_args[-1]
+
+
+def test_resolve_opencode_executable_prefers_native_exe_over_cmd_shim(tmp_path: Path, monkeypatch) -> None:
+    cmd_shim = tmp_path / "opencode.cmd"
+    cmd_shim.write_text("@echo off\n", encoding="utf-8")
+    native_exe = tmp_path / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+    native_exe.parent.mkdir(parents=True)
+    native_exe.write_bytes(b"MZ")
+
+    def fake_which(name: str):
+        if name == "opencode.cmd":
+            return str(cmd_shim)
+        return None
+
+    monkeypatch.setattr("adapters.opencode_runner.shutil.which", fake_which)
+    from adapters.opencode_runner import resolve_opencode_executable
+
+    assert resolve_opencode_executable() == str(native_exe)
+
+
 def test_validate_semgrep_config_blocks_urls_and_injection(tmp_path: Path) -> None:
     assert validate_semgrep_config("auto", tmp_path) == "auto"
     assert validate_semgrep_config("p/python", tmp_path) == "p/python"

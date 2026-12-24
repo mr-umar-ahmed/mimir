@@ -45,14 +45,19 @@ class OpenCodeResult(BaseModel):
 
 
 def resolve_opencode_executable(explicit: str | None = None) -> str:
-    """Resolve opencode.cmd / opencode.exe cleanly for Windows shell=False execution."""
+    """Resolve native opencode.exe (preferred on Windows) to avoid cmd.exe newline truncation."""
     if explicit:
         return explicit
-    for candidate in ("opencode.cmd", "opencode.exe", "opencode"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return "opencode"
+    direct = shutil.which("opencode.exe")
+    if direct:
+        return direct
+    cmd_shim = shutil.which("opencode.cmd")
+    if cmd_shim:
+        native_exe = Path(cmd_shim).parent / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+        if native_exe.exists():
+            return str(native_exe)
+        return cmd_shim
+    return shutil.which("opencode") or "opencode"
 
 
 def load_prompt_template(
@@ -103,7 +108,8 @@ def build_opencode_command(
     for rel_path in files or []:
         safe_rel = _validate_workspace_file(workspace_dir, rel_path)
         cmd.extend(["--file", safe_rel])
-    cmd.append(prompt)
+    safe_prompt = " ".join(prompt.splitlines()).strip() if exe.lower().endswith((".cmd", ".bat")) else prompt
+    cmd.append(safe_prompt)
     return cmd
 
 
@@ -215,6 +221,46 @@ def _apply_fallback_writes(workspace_dir: Path, calls: list[tuple[str, str]]) ->
     return applied, rejected
 
 
+def _run_subprocess_safe(
+    cmd: list[str],
+    *,
+    cwd: str,
+    timeout_s: int,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    if runner is not subprocess.run or os.name != "nt":
+        return runner(
+            cmd,
+            cwd=cwd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        taskkill = shutil.which("taskkill.exe") or "taskkill"
+        subprocess.run([taskkill, "/T", "/F", "/PID", str(proc.pid)], shell=False, capture_output=True, check=False)
+        proc.wait(timeout=5)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
+
+
 def run_opencode(
     workspace_dir: Path,
     model: str,
@@ -243,16 +289,11 @@ def run_opencode(
     safe_cmd = cmd[:-1] + ["<prompt>"]
     before = _snapshot_workspace(workspace_dir)
     try:
-        completed = runner(
+        completed = _run_subprocess_safe(
             cmd,
             cwd=str(workspace_dir.resolve()),
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
+            timeout_s=timeout_s,
+            runner=runner,
         )
     except FileNotFoundError:
         return OpenCodeResult(
