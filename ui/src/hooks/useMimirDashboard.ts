@@ -6,6 +6,7 @@ import type {
   CreateRunPayload,
   GateName,
   HealthStatus,
+  IteratePreset,
   RunLogEntry,
   RunSummary,
 } from "../types/mimir";
@@ -185,6 +186,48 @@ export function useMimirDashboard() {
     [token],
   );
 
+  const iterateRun = useCallback(
+    async (runId: string, preset: IteratePreset, instructions = "") => {
+      setBusyAction(`iterate:${preset}`);
+      setError(null);
+      setNotice(null);
+      try {
+        const updated = await mimirApi.iterateRun(runId, preset, instructions, token);
+        setRuns((prev) => prev.map((r) => (r.run_id === updated.run_id ? updated : r)));
+        setArtifactCache({});
+        setNotice(
+          updated.deploy_url && updated.phase === "DEPLOYED"
+            ? `Iteration ${updated.iteration_count} deployed to ${updated.deploy_url}.`
+            : `Iteration ${updated.iteration_count} finished at ${updated.phase}.`,
+        );
+        return updated;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Iteration failed.");
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [token],
+  );
+
+  const markSatisfied = useCallback(
+    async (runId: string, satisfied: boolean) => {
+      setBusyAction("satisfy");
+      setError(null);
+      try {
+        const updated = await mimirApi.markSatisfied(runId, satisfied, token);
+        setRuns((prev) => prev.map((r) => (r.run_id === updated.run_id ? updated : r)));
+        setNotice(satisfied ? `Marked ${runId} as finished.` : `Reopened ${runId} for edits.`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not update satisfaction state.");
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [token],
+  );
+
   return {
     token,
     setToken,
@@ -205,5 +248,7 @@ export function useMimirDashboard() {
     createRun,
     decideGate,
     advanceRun,
+    iterateRun,
+    markSatisfied,
   };
 }

@@ -4,6 +4,7 @@ import type {
   CreateRunPayload,
   GateName,
   HealthStatus,
+  IteratePreset,
   RunLogEntry,
   RunSummary,
 } from "../types/mimir";
@@ -84,4 +85,42 @@ export const mimirApi = {
     ),
   getLogs: (runId: string, token?: string) =>
     request<RunLogEntry[]>(`/runs/${encodeURIComponent(runId)}/logs?limit=300`, {}, token),
+  listFiles: (runId: string, token?: string) =>
+    request<{ run_id: string; files: string[] }>(`/runs/${encodeURIComponent(runId)}/files`, {}, token),
+  readFile: (runId: string, filePath: string, token?: string) =>
+    request<{ path: string; content: string }>(
+      `/runs/${encodeURIComponent(runId)}/files/${filePath.split("/").map(encodeURIComponent).join("/")}`,
+      {},
+      token,
+    ),
+  saveFile: (runId: string, filePath: string, content: string, token?: string) =>
+    request<{ path: string; bytes: number }>(
+      `/runs/${encodeURIComponent(runId)}/files/${filePath.split("/").map(encodeURIComponent).join("/")}`,
+      { method: "PUT", body: JSON.stringify({ content }) },
+      token,
+    ),
+  iterateRun: (runId: string, preset: IteratePreset, instructions: string, token?: string) =>
+    request<RunSummary>(
+      `/runs/${encodeURIComponent(runId)}/iterate`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          preset,
+          instructions: instructions.trim() || undefined,
+        }),
+      },
+      token,
+    ),
+  markSatisfied: (runId: string, satisfied: boolean, token?: string) =>
+    request<RunSummary>(
+      `/runs/${encodeURIComponent(runId)}/satisfy`,
+      { method: "POST", body: JSON.stringify({ satisfied }) },
+      token,
+    ),
+  helperChat: (runId: string, message: string, model: string | undefined, token?: string) =>
+    request<{ model: string; reply: string }>(
+      `/runs/${encodeURIComponent(runId)}/helper/chat`,
+      { method: "POST", body: JSON.stringify({ message, model }) },
+      token,
+    ),
 };

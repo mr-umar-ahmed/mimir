@@ -16,6 +16,12 @@ export type RunPhase =
 
 export type GateName = "SPEC_REVIEW" | "SECURITY_REVIEW" | "DEPLOY_REVIEW";
 export type DeployProvider = "auto" | "vercel" | "netlify";
+export type IteratePreset =
+  | "improve_ui"
+  | "improve_features"
+  | "fix_bug"
+  | "manual_proceed"
+  | "custom";
 
 export type ArtifactKey =
   | "spec"
@@ -54,6 +60,12 @@ export interface RunSummary {
   worktree_path: string | null;
   deploy_url: string | null;
   last_error: string | null;
+  coding_duration_s: number | null;
+  coding_started_at: string | null;
+  estimated_dev_seconds_min: number | null;
+  estimated_dev_seconds_max: number | null;
+  iteration_count: number;
+  satisfied: boolean;
   artifacts: Partial<Record<ArtifactKey, string>>;
   handoff_commands: string[];
 }
@@ -82,6 +94,11 @@ export interface CreateRunPayload {
   max_retries?: number;
   allow_fallback_writes: boolean;
   deploy_provider: DeployProvider;
+}
+
+export interface HelperChatMessage {
+  role: "user" | "assistant";
+  content: string;
 }
 
 export const ACTIVE_GATES: ReadonlySet<RunPhase> = new Set<RunPhase>([
