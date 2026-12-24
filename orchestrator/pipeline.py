@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -78,6 +80,96 @@ def detect_build_command(workspace_dir: Path) -> tuple[str, list[str] | None]:
     return "no_build_step", None
 
 
+class _StaticAssetParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.local_refs: list[str] = []
+        self._in_body = False
+        self._in_script = False
+        self.has_body_text = False
+        self.has_inline_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        lower = tag.lower()
+        if lower == "body":
+            self._in_body = True
+        elif lower == "script":
+            src = attr_map.get("src", "")
+            if src:
+                self.local_refs.append(src)
+            else:
+                self._in_script = True
+        elif lower == "link":
+            rel = attr_map.get("rel", "").lower()
+            href = attr_map.get("href", "")
+            if href and any(r in rel.split() for r in ("stylesheet", "icon", "modulepreload", "preload")):
+                self.local_refs.append(href)
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower == "body":
+            self._in_body = False
+        elif lower == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data.strip():
+            self.has_inline_script = True
+        elif self._in_body and data.strip():
+            self.has_body_text = True
+
+
+def _validate_static_html(workspace_dir: Path) -> BuildCheckResult:
+    ws_root = workspace_dir.resolve()
+    html_files = [p for p in workspace_dir.glob("*.html") if p.is_file() and p.stat().st_size > 0]
+    if not html_files:
+        return BuildCheckResult(
+            passed=False,
+            kind="static_html_check",
+            command=[],
+            exit_code=1,
+            error="All HTML files are empty.",
+        )
+    problems: list[str] = []
+    for html_path in html_files:
+        parser = _StaticAssetParser()
+        parser.feed(html_path.read_text(encoding="utf-8", errors="replace"))
+        for ref in parser.local_refs:
+            parts = urlsplit(ref)
+            if parts.scheme or parts.netloc or ref.startswith("//"):
+                continue
+            rel = parts.path
+            if not rel:
+                continue
+            if rel.startswith("/"):
+                candidate = (ws_root / rel.lstrip("/")).resolve()
+            else:
+                candidate = (html_path.parent / rel).resolve()
+            if not candidate.is_relative_to(ws_root):
+                problems.append(f"{html_path.name}: local asset escapes workspace: {ref}")
+            elif not candidate.exists() or not candidate.is_file() or candidate.stat().st_size == 0:
+                problems.append(f"{html_path.name}: missing or empty local asset: {ref}")
+        if not parser.has_body_text and not parser.has_inline_script and not parser.local_refs:
+            problems.append(f"{html_path.name}: body has no visible content or script")
+    if problems:
+        return BuildCheckResult(
+            passed=False,
+            kind="static_html_check",
+            command=[],
+            exit_code=1,
+            output_tail="\n".join(problems),
+            error="; ".join(problems)[:500],
+        )
+    return BuildCheckResult(
+        passed=True,
+        kind="static_html_check",
+        command=[],
+        exit_code=0,
+        output_tail=f"Validated {len(html_files)} HTML file(s) and local asset references.",
+    )
+
+
 def run_build_check(
     workspace_dir: Path,
     report_path: Path,
@@ -89,15 +181,7 @@ def run_build_check(
     kind, cmd = detect_build_command(workspace_dir)
     if cmd is None:
         if kind == "static_html_check":
-            html_files = [p for p in workspace_dir.glob("*.html") if p.is_file() and p.stat().st_size > 0]
-            result = BuildCheckResult(
-                passed=bool(html_files),
-                kind=kind,
-                command=[],
-                exit_code=0 if html_files else 1,
-                output_tail=f"Found {len(html_files)} non-empty HTML file(s).",
-                error=None if html_files else "All HTML files are empty.",
-            )
+            result = _validate_static_html(workspace_dir)
         else:
             result = BuildCheckResult(
                 passed=True,

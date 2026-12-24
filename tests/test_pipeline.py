@@ -326,3 +326,41 @@ def test_auto_deploy_records_skipped_netlify_when_unavailable(tmp_path: Path) ->
         assert saved["attempts"][1]["skipped"] is True
     finally:
         store.close()
+
+
+def test_static_html_check_rejects_missing_local_assets_and_traversal(tmp_path: Path) -> None:
+    ws = tmp_path / "broken_ws"
+    ws.mkdir()
+    (ws / "index.html").write_text(
+        '<html><head><link rel="stylesheet" href="app.css"></head>'
+        '<body><div id="app"></div><script src="app.js"></script></body></html>',
+        encoding="utf-8",
+    )
+    res = run_build_check(ws, tmp_path / "BUILD_REPORT.json")
+    assert res.passed is False
+    assert res.kind == "static_html_check"
+    assert "app.css" in (res.error or "")
+    assert "app.js" in (res.error or "")
+
+    ws_trav = tmp_path / "trav_ws"
+    ws_trav.mkdir()
+    (ws_trav / "index.html").write_text(
+        '<html><body><h1>Hi</h1><script src="../secret.js"></script></body></html>',
+        encoding="utf-8",
+    )
+    res_trav = run_build_check(ws_trav, tmp_path / "BUILD_TRAV.json")
+    assert res_trav.passed is False
+    assert "../secret.js" in (res_trav.error or "")
+
+
+def test_static_html_check_passes_self_contained_and_external_links(tmp_path: Path) -> None:
+    ws = tmp_path / "ok_ws"
+    ws.mkdir()
+    (ws / "index.html").write_text(
+        '<html><head><link rel="stylesheet" href="https://cdn.example/style.css"></head>'
+        '<body><h1>Todo</h1><script>console.log("ok")</script></body></html>',
+        encoding="utf-8",
+    )
+    res = run_build_check(ws, tmp_path / "BUILD_OK.json")
+    assert res.passed is True
+    assert res.kind == "static_html_check"
