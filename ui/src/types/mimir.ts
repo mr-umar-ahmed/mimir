@@ -66,6 +66,9 @@ export interface RunSummary {
   estimated_dev_seconds_max: number | null;
   iteration_count: number;
   satisfied: boolean;
+  model_warning?: string | null;
+  backend_hosting?: string | null;
+  local_commands?: string[];
   artifacts: Partial<Record<ArtifactKey, string>>;
   handoff_commands: string[];
 }

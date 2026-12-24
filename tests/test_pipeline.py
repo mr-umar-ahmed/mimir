@@ -216,6 +216,9 @@ def _make_deploy_ready_store(tmp_path: Path, deploy_provider: str = "auto") -> R
     store.transition("dep-001", RunPhase.DEPLOY_REVIEW)
     store.record_gate_decision("dep-001", Gate.DEPLOY_REVIEW.value, True)
     store.transition("dep-001", RunPhase.DEPLOYING)
+    ws = tmp_path / "runs" / "dep-001" / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "index.html").write_text("<h1>Deployable</h1>", encoding="utf-8")
     return store
 
 
@@ -364,3 +367,106 @@ def test_static_html_check_passes_self_contained_and_external_links(tmp_path: Pa
     res = run_build_check(ws, tmp_path / "BUILD_OK.json")
     assert res.passed is True
     assert res.kind == "static_html_check"
+
+
+def test_no_build_step_fails_closed_with_no_build_target(tmp_path: Path) -> None:
+    ws = tmp_path / "empty_ws"
+    ws.mkdir()
+    (ws / "SPEC.md").write_text("# Spec", encoding="utf-8")
+    (ws / "PLAN.json").write_text("{}", encoding="utf-8")
+
+    res = run_build_check(ws, tmp_path / "BUILD_EMPTY.json")
+    assert res.passed is False
+    assert res.kind == "no_build_step"
+    assert "NO_BUILD_TARGET" in (res.error or "")
+
+
+def test_fullstack_detection_build_and_publish_dir_resolution(tmp_path: Path) -> None:
+    from orchestrator.pipeline import resolve_deploy_target
+
+    ws = tmp_path / "fs_ws"
+    (ws / "backend").mkdir(parents=True)
+    (ws / "backend" / "package.json").write_text(
+        json.dumps({"name": "api", "main": "server.js", "scripts": {"start": "node server.js"}, "dependencies": {"express": "^4.19.0"}}),
+        encoding="utf-8",
+    )
+    (ws / "backend" / "server.js").write_text("const http = require('http');\n", encoding="utf-8")
+    (ws / "frontend").mkdir(parents=True)
+    (ws / "frontend" / "package.json").write_text(
+        json.dumps({"name": "web", "scripts": {"dev": "vite", "build": "vite build"}}),
+        encoding="utf-8",
+    )
+
+    kind, _ = detect_build_command(ws)
+    assert kind == "fullstack_check"
+
+    calls: list[tuple[list[str], str]] = []
+
+    def fake_run(args, **kwargs):
+        assert kwargs["shell"] is False
+        calls.append((list(args), kwargs["cwd"]))
+        if "build" in args:
+            dist = ws / "frontend" / "dist"
+            dist.mkdir(parents=True, exist_ok=True)
+            (dist / "index.html").write_text("<html><body><h1>Kanban</h1></body></html>", encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+
+    res = run_build_check(ws, tmp_path / "BUILD_FS.json", runner=fake_run)
+    assert res.passed is True
+    assert res.kind == "fullstack_check"
+    assert res.publish_dir == "frontend/dist"
+    assert res.backend_hosting == "local_only"
+    assert any("--check" in cmd for cmd, _ in calls)
+    assert any("build" in cmd and cwd.endswith("frontend") for cmd, cwd in calls)
+
+    pub_path, pub_rel, backend_hosting, local_cmds, warning = resolve_deploy_target(ws)
+    assert pub_path == (ws / "frontend" / "dist").resolve()
+    assert pub_rel == "frontend/dist"
+    assert backend_hosting == "local_only"
+    assert "cd backend && npm install && npm start" in local_cmds
+    assert "cd frontend && npm install && npm run dev" in local_cmds
+    assert warning is not None and "local" in warning.lower()
+
+
+def test_manual_proceed_fails_to_needs_human_review_when_no_build_target(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from orchestrator.main import create_app
+
+    deploy_called = {"count": 0}
+
+    def forbid_deploy(*args, **kwargs):
+        deploy_called["count"] += 1
+        raise AssertionError("Must NEVER deploy when BUILD_CHECK fails!")
+
+    app = create_app(
+        db_path=tmp_path / "mimir.db",
+        runs_root=tmp_path / "runs",
+        tools_dir=tmp_path / "tools",
+        opencode_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("manual_proceed must not invoke OpenCode")),
+        deploy_fn=forbid_deploy,
+        netlify_deploy_fn=forbid_deploy,
+        netlify_available_fn=lambda: True,
+        model_list_fn=lambda: ["qwen2.5-coder:3b", "llama3.2:1b"],
+    )
+    with TestClient(app) as client:
+        client.post(
+            "/runs",
+            json={"run_id": "empty-001", "project_name": "Empty", "research_input": "Make a todo app."},
+        )
+        res = client.post("/runs/empty-001/iterate", json={"preset": "manual_proceed"})
+        # SPEC_REVIEW cannot jump directly to BUILD_CHECK -> 409; test from NEEDS_HUMAN_REVIEW
+        assert res.status_code == 409
+
+    # Put run into NEEDS_HUMAN_REVIEW directly like kanban-fullstack-001
+    store = RunStore(db_path=tmp_path / "mimir.db", runs_root=tmp_path / "runs")
+    try:
+        store.transition("empty-001", RunPhase.FAILED, note="simulated retries exhausted")
+    finally:
+        store.close()
+
+    with TestClient(app) as client:
+        res2 = client.post("/runs/empty-001/iterate", json={"preset": "manual_proceed"})
+        assert res2.status_code == 200
+        assert res2.json()["phase"] == "NEEDS_HUMAN_REVIEW"
+        assert "NO_BUILD_TARGET" in (res2.json()["last_error"] or "")
+        assert deploy_called["count"] == 0

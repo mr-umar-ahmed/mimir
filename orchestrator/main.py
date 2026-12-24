@@ -97,6 +97,9 @@ class RunResponse(BaseModel):
     estimated_dev_seconds_max: int | None = None
     iteration_count: int = 0
     satisfied: bool = False
+    model_warning: str | None = None
+    backend_hosting: str | None = None
+    local_commands: list[str] = []
     artifacts: dict[str, str] = {}
     handoff_commands: list[str] = []
 
@@ -116,6 +119,29 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         )
         if (run_dir / fname).exists()
     }
+    model_warning: str | None = None
+    plan_file = run_dir / "PLAN.json"
+    if plan_file.exists():
+        try:
+            model_warning = json.loads(plan_file.read_text(encoding="utf-8")).get("model_warning")
+        except (OSError, ValueError):
+            model_warning = None
+    backend_hosting: str | None = None
+    local_commands: list[str] = []
+    deploy_file = run_dir / "DEPLOY.json"
+    if deploy_file.exists():
+        try:
+            dep_data = json.loads(deploy_file.read_text(encoding="utf-8"))
+            backend_hosting = dep_data.get("backend_hosting")
+            if isinstance(dep_data.get("local_commands"), list):
+                local_commands = [str(c) for c in dep_data["local_commands"]]
+        except (OSError, ValueError):
+            pass
+    elif (workspace_dir / "backend" / "package.json").is_file():
+        backend_hosting = "local_only"
+        local_commands = ["cd backend && npm install && npm start"]
+        if (workspace_dir / "frontend" / "package.json").is_file():
+            local_commands.append("cd frontend && npm install && npm run dev")
     return RunResponse(
         run_id=rec.run_id,
         project_name=rec.project_name,
@@ -139,6 +165,9 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         estimated_dev_seconds_max=rec.estimated_dev_seconds_max,
         iteration_count=rec.iteration_count,
         satisfied=rec.satisfied,
+        model_warning=model_warning,
+        backend_hosting=backend_hosting,
+        local_commands=local_commands,
         artifacts=artifacts,
         handoff_commands=build_handoff_commands(workspace_dir),
     )

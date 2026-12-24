@@ -124,12 +124,16 @@ def deploy_to_netlify(
     report_path: Path,
     *,
     deploy_approved: bool,
+    publish_dir: Path | None = None,
+    backend_hosting: str | None = None,
+    local_commands: list[str] | None = None,
+    warning: str | None = None,
     site_id: str | None = None,
     timeout_s: int = 300,
     executable: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> DeployReport:
-    """Deploy workspace_dir to Netlify production only when DEPLOY_REVIEW gate approved."""
+    """Deploy workspace_dir (or contained publish_dir) to Netlify production only when approved."""
     if not deploy_approved:
         raise PermissionError("Refusing to deploy: DEPLOY_REVIEW approval gate has not been approved.")
 
@@ -137,15 +141,20 @@ def deploy_to_netlify(
     if resolved_site and not _SITE_ID_RE.fullmatch(resolved_site):
         raise ValueError(f"Invalid Netlify site ID: {resolved_site!r}")
 
+    ws_root = workspace_dir.resolve()
+    target_dir = (publish_dir or ws_root).resolve()
+    if not target_dir.is_relative_to(ws_root):
+        raise ValueError("Deploy publish_dir escapes workspace directory.")
+
     exe = resolve_netlify_executable(executable)
-    cmd = [exe, "deploy", "--prod", "--json", "--dir", str(workspace_dir.resolve())]
+    cmd = [exe, "deploy", "--prod", "--json", "--dir", str(target_dir)]
     if resolved_site:
         cmd.extend(["--site", resolved_site])
 
     try:
         completed = _run_netlify_subprocess(
             cmd,
-            cwd=str(workspace_dir.resolve()),
+            cwd=str(ws_root),
             timeout_s=timeout_s,
             runner=runner,
         )
@@ -154,6 +163,10 @@ def deploy_to_netlify(
             succeeded=False,
             provider="netlify",
             exit_code=None,
+            publish_dir=str(target_dir),
+            backend_hosting=backend_hosting,
+            local_commands=list(local_commands or []),
+            warning=warning,
             command=cmd,
             error=f"Netlify CLI executable not found: {exe}",
         )
@@ -162,6 +175,10 @@ def deploy_to_netlify(
             succeeded=False,
             provider="netlify",
             exit_code=None,
+            publish_dir=str(target_dir),
+            backend_hosting=backend_hosting,
+            local_commands=list(local_commands or []),
+            warning=warning,
             command=cmd,
             error=f"Netlify deployment timed out after {timeout_s}s.",
         )
@@ -180,6 +197,10 @@ def deploy_to_netlify(
             provider="netlify",
             exit_code=completed.returncode,
             live_url=live_url,
+            publish_dir=str(target_dir),
+            backend_hosting=backend_hosting,
+            local_commands=list(local_commands or []),
+            warning=warning,
             command=cmd,
             error=error,
         )

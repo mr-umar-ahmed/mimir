@@ -41,6 +41,19 @@ _COMPLEX_KEYWORDS = (
     "kafka",
     "distributed",
     "real-time analytics",
+    "full-stack",
+    "fullstack",
+    "express",
+    "rest api",
+    "frontend/",
+    "backend/",
+    "/frontend",
+    "/backend",
+    "do not build a single",
+    "no single index.html",
+    "db.json",
+    "drag-and-drop",
+    "kanban",
 )
 
 
@@ -53,6 +66,7 @@ class RouteDecision(BaseModel):
     router_model: str
     num_ctx: int
     reason: str
+    model_warning: str | None = None
     available_models: list[str] = []
     handoff_commands: list[str] = []
 
@@ -69,6 +83,7 @@ class ExecutionPlan(BaseModel):
     target_files: list[str]
     verification_command: Literal["npm run build", "pytest", "static_check"]
     openhands_hook: dict[str, Any]
+    model_warning: str | None = None
     worktree_branch: str | None = None
     worktree_path: str | None = None
 
@@ -93,7 +108,8 @@ def classify_complexity(research_text: str, complexity_hint: str | None = None) 
 
     lowered = research_text.lower()
     hits = sum(1 for kw in _COMPLEX_KEYWORDS if kw in lowered)
-    if hits >= 2 or len(research_text) >= 6000:
+    has_split_dirs = ("frontend" in lowered and "backend" in lowered)
+    if hits >= 2 or has_split_dirs or len(research_text) >= 6000:
         return "complex"
     return "small"
 
@@ -167,6 +183,12 @@ def select_route(
         router_model = _pick_model(DEFAULT_ROUTER_MODEL, DEFAULT_ROUTER_MODEL, models)
 
     num_ctx = 8192 if complexity == "small" else 16384
+    model_warning = (
+        f"COMPLEX full-stack scope assigned to small CPU model '{coder_model}'. "
+        "3B models frequently fail multi-directory builds; consider qwen2.5-coder:7b+ or manual Studio edits."
+        if complexity == "complex" and ("3b" in coder_model.lower() or "1b" in coder_model.lower())
+        else None
+    )
     handoff = build_handoff_commands(workspace_dir) if workspace_dir is not None else []
     return RouteDecision(
         complexity=complexity,
@@ -174,6 +196,7 @@ def select_route(
         router_model=router_model,
         num_ctx=num_ctx,
         reason=reason,
+        model_warning=model_warning,
         available_models=models,
         handoff_commands=handoff,
     )
@@ -210,11 +233,19 @@ def build_plan_from_spec(
     """Build a validated PLAN.json model from SPEC.md and routing decision."""
     corpus = " ".join([spec.summary, *spec.goals, *spec.requirements, *spec.architecture]).lower()
     hits = sum(1 for kw in _COMPLEX_KEYWORDS if kw in corpus)
+    has_split_dirs = ("frontend" in corpus and "backend" in corpus)
     score = 15 + hits * 15 + (20 if len(corpus) >= 6000 else 0) + (10 if len(spec.requirements) >= 5 else 0)
-    is_complex = route.complexity == "complex" or hits >= 2
+    is_complex = route.complexity == "complex" or hits >= 2 or has_split_dirs
     if is_complex:
         score = max(score, 60)
     score = min(100, max(0, score))
+
+    model_warning = route.model_warning or (
+        f"COMPLEX full-stack scope assigned to small CPU model '{route.coder_model}'. "
+        "3B models frequently fail multi-directory builds; consider qwen2.5-coder:7b+ or manual Studio edits."
+        if is_complex and ("3b" in route.coder_model.lower() or "1b" in route.coder_model.lower())
+        else None
+    )
 
     complexity_label: Literal["SIMPLE", "COMPLEX"] = "COMPLEX" if is_complex else "SIMPLE"
     mode: Literal["single_agent", "worktree_multi_agent_stub"] = (
@@ -255,6 +286,7 @@ def build_plan_from_spec(
         target_files=_extract_target_files(spec),
         verification_command=_choose_verification_command(spec),
         openhands_hook=openhands_hook,
+        model_warning=model_warning,
         worktree_branch=worktree_branch,
         worktree_path=worktree_path,
     )

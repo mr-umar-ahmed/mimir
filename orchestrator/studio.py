@@ -287,7 +287,12 @@ def build_studio_router(
             )
 
         store.record_gate_decision(rec.run_id, Gate.DEPLOY_REVIEW.value, True, notes=f"Studio iterate: {body.preset}")
-        final = run_build_security_deploy(store, rec.run_id, deps)
+        final = run_build_security_deploy(
+            store,
+            rec.run_id,
+            deps,
+            allow_code_retries=(body.preset != "manual_proceed"),
+        )
         return build_response(store, final)
 
     @router.post("/runs/{run_id}/helper/chat", dependencies=[Depends(require_auth)])
