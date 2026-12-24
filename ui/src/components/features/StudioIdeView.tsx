@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, ExternalLink, FileCode2, PanelRightClose, PanelRightOpen, Play, RefreshCw, Save } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, ExternalLink, FileCode2, Loader2, PanelRightClose, PanelRightOpen, Play, RefreshCw, Save } from "lucide-react";
 import { mimirApi } from "../../services/api";
 import type { IteratePreset, RunSummary } from "../../types/mimir";
 import { Badge, phaseTone } from "../ui/Badge";
@@ -33,8 +33,11 @@ export function StudioIdeView({
   const [studioErr, setStudioErr] = useState<string | null>(null);
   const [instructions, setInstructions] = useState("");
   const [helperOpen, setHelperOpen] = useState(true);
+  const [inFlightPreset, setInFlightPreset] = useState<IteratePreset | null>(null);
+  const iterateLockRef = useRef(false);
 
   const dirty = activeFile !== null && content !== savedContent;
+  const iterateLocked = busyAction !== null || inFlightPreset !== null;
 
   const refreshFiles = useCallback(async () => {
     try {
@@ -98,21 +101,29 @@ export function StudioIdeView({
   }, [run.run_id, activeFile, content, saving, token]);
 
   async function handlePreset(preset: IteratePreset) {
-    if (dirty && activeFile) {
-      await handleSave();
-    }
-    setStudioMsg(null);
-    const updated = await onIterate(run.run_id, preset, instructions);
-    if (updated) {
-      await refreshFiles();
-      if (activeFile) {
-        const refreshed = await mimirApi.readFile(run.run_id, activeFile, token).catch(() => null);
-        if (refreshed) {
-          setContent(refreshed.content);
-          setSavedContent(refreshed.content);
-        }
+    if (iterateLockRef.current || busyAction !== null) return;
+    iterateLockRef.current = true;
+    setInFlightPreset(preset);
+    try {
+      if (dirty && activeFile) {
+        await handleSave();
       }
-      if (preset === "custom") setInstructions("");
+      setStudioMsg(null);
+      const updated = await onIterate(run.run_id, preset, instructions);
+      if (updated) {
+        await refreshFiles();
+        if (activeFile) {
+          const refreshed = await mimirApi.readFile(run.run_id, activeFile, token).catch(() => null);
+          if (refreshed) {
+            setContent(refreshed.content);
+            setSavedContent(refreshed.content);
+          }
+        }
+        if (preset === "custom") setInstructions("");
+      }
+    } finally {
+      iterateLockRef.current = false;
+      setInFlightPreset(null);
     }
   }
 
@@ -145,9 +156,17 @@ export function StudioIdeView({
             <Save className="h-3.5 w-3.5" />
             <span>{saving ? "Saving..." : "Save (Ctrl+S)"}</span>
           </Button>
-          <Button variant="primary" disabled={busyAction !== null} onClick={() => void handlePreset("manual_proceed")}>
-            <Play className="h-3.5 w-3.5" />
-            <span>{busyAction === "iterate:manual_proceed" ? "Deploying..." : "Proceed (Build & Redeploy)"}</span>
+          <Button variant="primary" disabled={iterateLocked} onClick={() => void handlePreset("manual_proceed")}>
+            {busyAction === "iterate:manual_proceed" || inFlightPreset === "manual_proceed" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {busyAction === "iterate:manual_proceed" || inFlightPreset === "manual_proceed"
+                ? "Deploying..."
+                : "Proceed (Build & Redeploy)"}
+            </span>
           </Button>
           <Button variant="ghost" onClick={() => setHelperOpen((v) => !v)} aria-label="Toggle AI helper">
             {helperOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
@@ -211,13 +230,13 @@ export function StudioIdeView({
 
           <section className="border-t border-[#26262C] bg-[#111114] p-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" disabled={busyAction !== null} onClick={() => void handlePreset("improve_ui")}>
+              <Button variant="secondary" disabled={iterateLocked} onClick={() => void handlePreset("improve_ui")}>
                 {busyAction === "iterate:improve_ui" ? "Improving..." : "Improve UI/UX"}
               </Button>
-              <Button variant="secondary" disabled={busyAction !== null} onClick={() => void handlePreset("improve_features")}>
+              <Button variant="secondary" disabled={iterateLocked} onClick={() => void handlePreset("improve_features")}>
                 {busyAction === "iterate:improve_features" ? "Updating..." : "Improve Features"}
               </Button>
-              <Button variant="danger" disabled={busyAction !== null} onClick={() => void handlePreset("fix_bug")}>
+              <Button variant="danger" disabled={iterateLocked} onClick={() => void handlePreset("fix_bug")}>
                 {busyAction === "iterate:fix_bug" ? "Fixing..." : "Not Working Properly"}
               </Button>
             </div>
@@ -231,7 +250,7 @@ export function StudioIdeView({
               />
               <Button
                 variant="primary"
-                disabled={busyAction !== null || !instructions.trim()}
+                disabled={iterateLocked || !instructions.trim()}
                 onClick={() => void handlePreset("custom")}
               >
                 {busyAction === "iterate:custom" ? "Running..." : "Apply custom"}

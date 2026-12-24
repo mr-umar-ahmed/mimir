@@ -13,6 +13,7 @@ const TABS: { key: ArtifactKey | "logs"; label: string }[] = [
   { key: "security_report", label: "SECURITY_REPORT.json" },
   { key: "pr_review", label: "PR_REVIEW.json" },
   { key: "deploy", label: "DEPLOY.json" },
+  { key: "ui_upgrade", label: "UI_UPGRADE.json" },
   { key: "logs", label: "Logs" },
 ];
 

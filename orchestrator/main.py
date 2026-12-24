@@ -22,7 +22,8 @@ from adapters.security_runner import resolve_semgrep_executable, run_semgrep
 from adapters.vercel_runner import deploy_to_vercel, resolve_vercel_executable
 from orchestrator.gates import Gate, build_handoff_commands, next_phase_after_gate
 from orchestrator.phased_coder import run_phased_codegen
-from orchestrator.pipeline import PipelineDeps, run_build_check, run_until_gate, step_pipeline
+from orchestrator.pipeline import PipelineDeps, run_build_check, run_build_security_deploy, run_until_gate, step_pipeline
+from orchestrator.ui_upgrade import PALETTES, StyleSource, upgrade_workspace_ui
 from orchestrator.router import (
     build_plan_from_spec,
     estimate_dev_seconds,
@@ -55,6 +56,7 @@ _ARTIFACT_FILES: dict[str, str] = {
     "pr_review": "PR_REVIEW.json",
     "deploy": "DEPLOY.json",
     "phased_progress": "PHASED_PROGRESS.json",
+    "ui_upgrade": "UI_UPGRADE.json",
 }
 _MAX_ARTIFACT_READ_BYTES = 512 * 1024
 
@@ -74,6 +76,13 @@ class ApproveGateRequest(BaseModel):
     approved: bool
     notes: str | None = Field(default=None, max_length=1000)
     auto_resume: bool = True
+
+
+class UpgradeUIRequest(BaseModel):
+    accept: bool
+    spline_url: str | None = Field(default=None, max_length=512)
+    palette: str | None = Field(default=None, max_length=64)
+    style_source: StyleSource = "auto"
 
 
 class RunResponse(BaseModel):
@@ -99,6 +108,8 @@ class RunResponse(BaseModel):
     estimated_dev_seconds_max: int | None = None
     iteration_count: int = 0
     satisfied: bool = False
+    ui_upgraded: bool = False
+    ui_prompt_dismissed: bool = False
     model_warning: str | None = None
     backend_hosting: str | None = None
     local_commands: list[str] = []
@@ -120,6 +131,7 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
             ("pr_review", "PR_REVIEW.json"),
             ("deploy", "DEPLOY.json"),
             ("phased_progress", "PHASED_PROGRESS.json"),
+            ("ui_upgrade", "UI_UPGRADE.json"),
         )
         if (run_dir / fname).exists()
     }
@@ -176,6 +188,8 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         estimated_dev_seconds_max=rec.estimated_dev_seconds_max,
         iteration_count=rec.iteration_count,
         satisfied=rec.satisfied,
+        ui_upgraded=rec.ui_upgraded,
+        ui_prompt_dismissed=rec.ui_prompt_dismissed,
         model_warning=model_warning,
         backend_hosting=backend_hosting,
         local_commands=local_commands,
@@ -201,6 +215,7 @@ def create_app(
     worktree_fn: Callable[..., dict[str, str | None]] | None = None,
     phased_fn: Callable[..., Any] | None = None,
     helper_chat_fn: Callable[..., str] | None = None,
+    ui_upgrade_fn: Callable[..., Any] | None = None,
     model_list_fn: Callable[[], list[str]] | None = None,
 ) -> FastAPI:
     resolved_db = db_path or (_MIMIR_ROOT / "mimir_state.db")
@@ -221,6 +236,7 @@ def create_app(
     )
     prepare_worktree_impl = worktree_fn or prepare_complex_worktree
     list_models_impl = model_list_fn or list_ollama_models
+    ui_upgrade_impl = ui_upgrade_fn or upgrade_workspace_ui
 
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if not expected_token:
@@ -406,6 +422,74 @@ def create_app(
             "filename": filename,
             "content": resolved.read_text(encoding="utf-8", errors="replace"),
         }
+
+    @app.post("/runs/{run_id}/upgrade-ui", dependencies=[Depends(require_auth)])
+    def upgrade_ui(run_id: str, body: UpgradeUIRequest) -> RunResponse:
+        store: RunStore = app.state.store
+        try:
+            rec = store.get_run(run_id)
+            if rec is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found.")
+            run_dir = resolve_run_dir(store.runs_root, rec.run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        if not body.accept:
+            updated = store.update_fields(rec.run_id, ui_prompt_dismissed=1)
+            store.add_log(rec.run_id, "INFO", updated.phase, "UI upgrade prompt dismissed; keeping existing build.")
+            return _build_response(store, updated)
+
+        ws_dir = run_dir / "workspace"
+        if not (ws_dir / "index.html").is_file():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="UI upgrade requires a static workspace index.html.",
+            )
+        valid_palettes = {p.id for p in PALETTES} | {"random"}
+        if body.palette is not None and body.palette not in valid_palettes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown palette: {body.palette}",
+            )
+        try:
+            store.transition(
+                rec.run_id,
+                RunPhase.BUILD_CHECK,
+                note=f"Applying UI upgrade ({body.style_source}).",
+                updates={"last_error": None},
+            )
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+        try:
+            report = ui_upgrade_impl(
+                ws_dir,
+                run_dir,
+                style_source=body.style_source,
+                palette_id=body.palette,
+                spline_url=body.spline_url,
+                project_name=rec.project_name,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            store.transition(
+                rec.run_id,
+                RunPhase.NEEDS_HUMAN_REVIEW,
+                note="UI upgrade failed validation.",
+                updates={"last_error": str(exc)},
+            )
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        store.add_log(
+            rec.run_id,
+            "INFO",
+            RunPhase.BUILD_CHECK,
+            f"UI upgrade prepared (mode={report.mode}, palette={report.palette_id}).",
+        )
+        store.record_gate_decision(rec.run_id, Gate.DEPLOY_REVIEW.value, True, notes=f"UI upgrade: {body.style_source}")
+        final = run_build_security_deploy(store, rec.run_id, deps, allow_code_retries=False)
+        if final.phase == RunPhase.DEPLOYED:
+            final = store.update_fields(rec.run_id, ui_upgraded=1, ui_prompt_dismissed=0)
+        return _build_response(store, final)
 
     @app.get("/runs/{run_id}/logs", dependencies=[Depends(require_auth)])
     def get_run_logs(run_id: str, limit: int = Query(default=200, ge=1, le=1000)) -> list[dict[str, Any]]:
