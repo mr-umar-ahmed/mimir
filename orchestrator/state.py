@@ -77,6 +77,7 @@ class RunRecord(BaseModel):
     max_retries: int = 3
     allow_fallback_writes: bool = False
     execution_mode: str = "single_agent"
+    deploy_provider: str = "auto"
     worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
@@ -160,6 +161,7 @@ class RunStore:
                     max_retries INTEGER NOT NULL DEFAULT 3,
                     allow_fallback_writes INTEGER NOT NULL DEFAULT 0,
                     execution_mode TEXT NOT NULL DEFAULT 'single_agent',
+                    deploy_provider TEXT NOT NULL DEFAULT 'auto',
                     worktree_path TEXT,
                     deploy_url TEXT,
                     last_error TEXT,
@@ -195,6 +197,7 @@ class RunStore:
                 ("build_retries", "INTEGER NOT NULL DEFAULT 0"),
                 ("allow_fallback_writes", "INTEGER NOT NULL DEFAULT 0"),
                 ("execution_mode", "TEXT NOT NULL DEFAULT 'single_agent'"),
+                ("deploy_provider", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("worktree_path", "TEXT"),
             ):
                 if col_name not in existing_cols:
@@ -215,6 +218,7 @@ class RunStore:
             max_retries=row["max_retries"],
             allow_fallback_writes=bool(row["allow_fallback_writes"]),
             execution_mode=row["execution_mode"],
+            deploy_provider=row["deploy_provider"],
             worktree_path=row["worktree_path"],
             deploy_url=row["deploy_url"],
             last_error=row["last_error"],
@@ -233,6 +237,7 @@ class RunStore:
         max_retries: int = 3,
         allow_fallback_writes: bool = False,
         execution_mode: str = "single_agent",
+        deploy_provider: str = "auto",
         worktree_path: str | None = None,
     ) -> RunRecord:
         safe_id = validate_run_id(run_id)
@@ -243,8 +248,8 @@ class RunStore:
                 INSERT INTO runs (
                     run_id, project_name, phase, complexity, coder_model, router_model,
                     code_retries, build_retries, security_retries, max_retries,
-                    allow_fallback_writes, execution_mode, worktree_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+                    allow_fallback_writes, execution_mode, deploy_provider, worktree_path, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     safe_id,
@@ -256,6 +261,7 @@ class RunStore:
                     max_retries,
                     int(allow_fallback_writes),
                     execution_mode,
+                    deploy_provider,
                     worktree_path,
                     now,
                     now,

@@ -238,3 +238,32 @@ def test_cors_scoped_to_local_vite_origins_and_artifact_reader(tmp_path: Path) -
         assert bad_name.status_code in (400, 404)
         unknown = client.get("/runs/art-001/artifacts/env")
         assert unknown.status_code == 404
+
+
+def test_create_run_persists_deploy_provider_and_rejects_invalid_value(tmp_path: Path) -> None:
+    app = _make_stub_app(tmp_path)
+    with TestClient(app) as client:
+        res = client.post(
+            "/runs",
+            json={
+                "run_id": "nl-001",
+                "project_name": "Netlify Run",
+                "research_input": "Build a static landing page.",
+                "deploy_provider": "netlify",
+            },
+        )
+        assert res.status_code == 201
+        assert res.json()["deploy_provider"] == "netlify"
+        health = client.get("/health").json()
+        assert "netlify_available" in health
+
+        bad = client.post(
+            "/runs",
+            json={
+                "run_id": "nl-002",
+                "project_name": "Bad Provider",
+                "research_input": "Static page.",
+                "deploy_provider": "heroku",
+            },
+        )
+        assert bad.status_code == 422

@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from "react";
 import { X } from "lucide-react";
 import { Button } from "../ui/Button";
-import type { CreateRunPayload } from "../../types/mimir";
+import type { CreateRunPayload, DeployProvider } from "../../types/mimir";
 
 interface NewRunModalProps {
   open: boolean;
@@ -17,6 +17,7 @@ export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps)
   const [projectName, setProjectName] = useState("");
   const [researchInput, setResearchInput] = useState("");
   const [allowFallbackWrites, setAllowFallbackWrites] = useState(false);
+  const [deployProvider, setDeployProvider] = useState<DeployProvider>("auto");
   const [validationError, setValidationError] = useState<string | null>(null);
 
   if (!open) return null;
@@ -41,12 +42,14 @@ export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps)
       project_name: trimmedName,
       research_input: trimmedSpec,
       allow_fallback_writes: allowFallbackWrites,
+      deploy_provider: deployProvider,
     });
     if (ok) {
       setSlug("");
       setProjectName("");
       setResearchInput("");
       setAllowFallbackWrites(false);
+      setDeployProvider("auto");
       onClose();
     }
   }
@@ -115,6 +118,22 @@ export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps)
               placeholder="# Project title&#10;Summary: ...&#10;## Goals&#10;- ..."
               className="mt-1.5 w-full rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2 font-mono text-xs leading-relaxed text-[#F4F4F5] placeholder:text-[#71717A]"
             />
+          </div>
+
+          <div>
+            <label htmlFor="deploy-provider" className="block text-xs font-medium text-[#E4E4E7]">
+              Deploy provider
+            </label>
+            <select
+              id="deploy-provider"
+              value={deployProvider}
+              onChange={(e) => setDeployProvider(e.target.value as DeployProvider)}
+              className="mt-1.5 w-full rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2 text-xs text-[#F4F4F5]"
+            >
+              <option value="auto">auto (Vercel first, Netlify fallback)</option>
+              <option value="vercel">vercel (Vercel only)</option>
+              <option value="netlify">netlify (Netlify only)</option>
+            </select>
           </div>
 
           <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2.5">

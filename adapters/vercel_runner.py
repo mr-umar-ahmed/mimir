@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from pydantic import BaseModel
@@ -18,10 +18,12 @@ _HTTPS_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::\d+)?(?:/[^\s\"'<>]*)?")
 
 class DeployReport(BaseModel):
     succeeded: bool
+    provider: str = "vercel"
     exit_code: int | None
     live_url: str | None = None
     command: list[str]
     error: str | None = None
+    attempts: list[dict[str, Any]] = []
 
 
 def resolve_vercel_executable(explicit: str | None = None) -> str:

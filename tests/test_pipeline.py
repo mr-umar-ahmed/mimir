@@ -193,3 +193,136 @@ def test_security_retry_exhaustion_transitions_to_needs_human_review(tmp_path: P
         assert final.security_retries == 3
     finally:
         store.close()
+
+
+def _make_deploy_ready_store(tmp_path: Path, deploy_provider: str = "auto") -> RunStore:
+    store = RunStore(db_path=tmp_path / "mimir.db", runs_root=tmp_path / "runs")
+    store.create_run(
+        run_id="dep-001",
+        project_name="Deploy Test",
+        complexity="small",
+        coder_model="qwen2.5-coder:3b",
+        router_model="llama3.2:1b",
+        deploy_provider=deploy_provider,
+    )
+    store.transition("dep-001", RunPhase.SPEC_REVIEW)
+    store.record_gate_decision("dep-001", Gate.SPEC_REVIEW.value, True)
+    store.transition("dep-001", RunPhase.CODING)
+    store.transition("dep-001", RunPhase.BUILD_CHECK)
+    store.transition("dep-001", RunPhase.SECURITY_SCAN)
+    store.transition("dep-001", RunPhase.SECURITY_REVIEW)
+    store.record_gate_decision("dep-001", Gate.SECURITY_REVIEW.value, True)
+    store.transition("dep-001", RunPhase.PR_REVIEW)
+    store.transition("dep-001", RunPhase.DEPLOY_REVIEW)
+    store.record_gate_decision("dep-001", Gate.DEPLOY_REVIEW.value, True)
+    store.transition("dep-001", RunPhase.DEPLOYING)
+    return store
+
+
+def test_auto_deploy_falls_back_from_vercel_to_netlify_and_records_both_attempts(tmp_path: Path) -> None:
+    store = _make_deploy_ready_store(tmp_path, deploy_provider="auto")
+    try:
+        def fail_vercel(ws: Path, report_path: Path, *, deploy_approved: bool, **kwargs):
+            assert deploy_approved is True
+            return DeployReport(
+                succeeded=False,
+                provider="vercel",
+                exit_code=1,
+                command=["vercel.cmd", "--prod", "--yes"],
+                error="Loading teams...",
+            )
+
+        def ok_netlify(ws: Path, report_path: Path, *, deploy_approved: bool, **kwargs):
+            assert deploy_approved is True
+            return DeployReport(
+                succeeded=True,
+                provider="netlify",
+                exit_code=0,
+                live_url="https://notes-fallback.netlify.app",
+                command=["netlify.cmd", "deploy", "--prod", "--json"],
+            )
+
+        deps = PipelineDeps(
+            tools_dir=tmp_path / "tools",
+            opencode_fn=lambda *a, **k: None,
+            build_fn=lambda *a, **k: BuildCheckResult(passed=True, kind="no_build_step", command=[], exit_code=0),
+            security_fn=lambda *a, **k: SecurityReport(passed=True, config="auto"),
+            pr_review_fn=lambda *a, **k: None,
+            deploy_fn=fail_vercel,
+            netlify_deploy_fn=ok_netlify,
+            netlify_available_fn=lambda: True,
+        )
+        final = run_until_gate(store, "dep-001", deps)
+        assert final.phase == RunPhase.DEPLOYED
+        assert final.deploy_url == "https://notes-fallback.netlify.app"
+
+        saved = json.loads((tmp_path / "runs" / "dep-001" / "DEPLOY.json").read_text(encoding="utf-8"))
+        assert saved["provider"] == "netlify"
+        assert [a["provider"] for a in saved["attempts"]] == ["vercel", "netlify"]
+        assert saved["attempts"][0]["succeeded"] is False
+        assert saved["attempts"][1]["succeeded"] is True
+    finally:
+        store.close()
+
+
+def test_netlify_only_provider_skips_vercel(tmp_path: Path) -> None:
+    store = _make_deploy_ready_store(tmp_path, deploy_provider="netlify")
+    try:
+        def fail_if_vercel(*args, **kwargs):
+            raise AssertionError("Vercel must not be called when deploy_provider=netlify")
+
+        def ok_netlify(ws: Path, report_path: Path, *, deploy_approved: bool, **kwargs):
+            return DeployReport(
+                succeeded=True,
+                provider="netlify",
+                exit_code=0,
+                live_url="https://notes-direct.netlify.app",
+                command=["netlify.cmd", "deploy", "--prod", "--json"],
+            )
+
+        deps = PipelineDeps(
+            tools_dir=tmp_path / "tools",
+            opencode_fn=lambda *a, **k: None,
+            build_fn=lambda *a, **k: BuildCheckResult(passed=True, kind="no_build_step", command=[], exit_code=0),
+            security_fn=lambda *a, **k: SecurityReport(passed=True, config="auto"),
+            pr_review_fn=lambda *a, **k: None,
+            deploy_fn=fail_if_vercel,
+            netlify_deploy_fn=ok_netlify,
+            netlify_available_fn=lambda: True,
+        )
+        final = run_until_gate(store, "dep-001", deps)
+        assert final.phase == RunPhase.DEPLOYED
+        assert final.deploy_url == "https://notes-direct.netlify.app"
+    finally:
+        store.close()
+
+
+def test_auto_deploy_records_skipped_netlify_when_unavailable(tmp_path: Path) -> None:
+    store = _make_deploy_ready_store(tmp_path, deploy_provider="auto")
+    try:
+        def fail_vercel(ws: Path, report_path: Path, *, deploy_approved: bool, **kwargs):
+            return DeployReport(
+                succeeded=False,
+                provider="vercel",
+                exit_code=1,
+                command=["vercel.cmd", "--prod", "--yes"],
+                error="Loading teams...",
+            )
+
+        deps = PipelineDeps(
+            tools_dir=tmp_path / "tools",
+            opencode_fn=lambda *a, **k: None,
+            build_fn=lambda *a, **k: BuildCheckResult(passed=True, kind="no_build_step", command=[], exit_code=0),
+            security_fn=lambda *a, **k: SecurityReport(passed=True, config="auto"),
+            pr_review_fn=lambda *a, **k: None,
+            deploy_fn=fail_vercel,
+            netlify_available_fn=lambda: False,
+        )
+        final = run_until_gate(store, "dep-001", deps)
+        assert final.phase == RunPhase.FAILED
+        saved = json.loads((tmp_path / "runs" / "dep-001" / "DEPLOY.json").read_text(encoding="utf-8"))
+        assert len(saved["attempts"]) == 2
+        assert saved["attempts"][1]["provider"] == "netlify"
+        assert saved["attempts"][1]["skipped"] is True
+    finally:
+        store.close()

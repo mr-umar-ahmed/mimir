@@ -15,6 +15,7 @@ export type RunPhase =
   | "REJECTED";
 
 export type GateName = "SPEC_REVIEW" | "SECURITY_REVIEW" | "DEPLOY_REVIEW";
+export type DeployProvider = "auto" | "vercel" | "netlify";
 
 export type ArtifactKey =
   | "spec"
@@ -31,6 +32,8 @@ export interface HealthStatus {
   opencode: string;
   semgrep: string;
   vercel: string;
+  netlify?: string;
+  netlify_available?: boolean;
   pr_agent_repo_present: boolean;
 }
 
@@ -47,6 +50,7 @@ export interface RunSummary {
   max_retries: number;
   allow_fallback_writes: boolean;
   execution_mode: string;
+  deploy_provider: DeployProvider;
   worktree_path: string | null;
   deploy_url: string | null;
   last_error: string | null;
@@ -77,6 +81,7 @@ export interface CreateRunPayload {
   complexity_hint?: "small" | "complex";
   max_retries?: number;
   allow_fallback_writes: boolean;
+  deploy_provider: DeployProvider;
 }
 
 export const ACTIVE_GATES: ReadonlySet<RunPhase> = new Set<RunPhase>([

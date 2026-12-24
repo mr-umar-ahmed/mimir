@@ -8,12 +8,13 @@ import secrets
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from adapters.netlify_runner import deploy_to_netlify, is_netlify_available, resolve_netlify_executable
 from adapters.opencode_runner import resolve_opencode_executable, run_opencode
 from adapters.pr_agent_runner import run_pr_agent_review
 from adapters.research import parse_research_to_spec, render_spec_markdown
@@ -61,6 +62,7 @@ class CreateRunRequest(BaseModel):
     complexity_hint: str | None = None
     max_retries: int = Field(default=3, ge=1, le=5)
     allow_fallback_writes: bool = False
+    deploy_provider: Literal["auto", "vercel", "netlify"] = "auto"
 
 
 class ApproveGateRequest(BaseModel):
@@ -83,6 +85,7 @@ class RunResponse(BaseModel):
     max_retries: int
     allow_fallback_writes: bool
     execution_mode: str
+    deploy_provider: str = "auto"
     worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
@@ -118,6 +121,7 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         max_retries=rec.max_retries,
         allow_fallback_writes=rec.allow_fallback_writes,
         execution_mode=rec.execution_mode,
+        deploy_provider=rec.deploy_provider,
         worktree_path=rec.worktree_path,
         deploy_url=rec.deploy_url,
         last_error=rec.last_error,
@@ -137,6 +141,8 @@ def create_app(
     security_fn: Callable[..., Any] | None = None,
     pr_review_fn: Callable[..., Any] | None = None,
     deploy_fn: Callable[..., Any] | None = None,
+    netlify_deploy_fn: Callable[..., Any] | None = None,
+    netlify_available_fn: Callable[[], bool] | None = None,
     worktree_fn: Callable[..., dict[str, str | None]] | None = None,
     model_list_fn: Callable[[], list[str]] | None = None,
 ) -> FastAPI:
@@ -152,6 +158,8 @@ def create_app(
         security_fn=security_fn or run_semgrep,
         pr_review_fn=pr_review_fn or run_pr_agent_review,
         deploy_fn=deploy_fn or deploy_to_vercel,
+        netlify_deploy_fn=netlify_deploy_fn or deploy_to_netlify,
+        netlify_available_fn=netlify_available_fn or is_netlify_available,
     )
     prepare_worktree_impl = worktree_fn or prepare_complex_worktree
     list_models_impl = model_list_fn or list_ollama_models
@@ -193,6 +201,8 @@ def create_app(
             "opencode": resolve_opencode_executable(),
             "semgrep": resolve_semgrep_executable(),
             "vercel": resolve_vercel_executable(),
+            "netlify": resolve_netlify_executable(),
+            "netlify_available": (netlify_available_fn or is_netlify_available)(),
             "pr_agent_repo_present": (resolved_tools / "pr-agent").exists(),
         }
 
@@ -242,6 +252,7 @@ def create_app(
             max_retries=body.max_retries,
             allow_fallback_writes=body.allow_fallback_writes,
             execution_mode=plan.execution_mode,
+            deploy_provider=body.deploy_provider,
             worktree_path=plan.worktree_path,
         )
         rec = store.transition(

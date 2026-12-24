@@ -225,6 +225,53 @@ def test_resolve_opencode_executable_prefers_native_exe_over_cmd_shim(tmp_path: 
     assert resolve_opencode_executable() == str(native_exe)
 
 
+def test_netlify_runner_refuses_unapproved_deploy_and_parses_json_url(tmp_path: Path) -> None:
+    from adapters.netlify_runner import deploy_to_netlify, extract_netlify_url
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    report_path = tmp_path / "DEPLOY.json"
+
+    with pytest.raises(PermissionError):
+        deploy_to_netlify(ws, report_path, deploy_approved=False, executable="netlify.cmd")
+
+    assert extract_netlify_url('{"deploy":{"ssl_url":"https://mimir-notes.netlify.app"}}') == "https://mimir-notes.netlify.app"
+    assert extract_netlify_url('{"url":"http://insecure.netlify.app"}') is None
+
+    def fake_run(args, **kwargs):
+        assert kwargs["shell"] is False
+        assert args == ["netlify.cmd", "deploy", "--prod", "--json", "--dir", str(ws.resolve())]
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=json.dumps({"ssl_url": "https://mimir-notes.netlify.app", "deploy_url": "http://abc--mimir-notes.netlify.app"}),
+            stderr="",
+        )
+
+    rep = deploy_to_netlify(ws, report_path, deploy_approved=True, executable="netlify.cmd", runner=fake_run)
+    assert rep.succeeded is True
+    assert rep.provider == "netlify"
+    assert rep.live_url == "https://mimir-notes.netlify.app"
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["provider"] == "netlify"
+    assert saved["live_url"] == "https://mimir-notes.netlify.app"
+
+
+def test_netlify_runner_rejects_unsafe_site_id(tmp_path: Path) -> None:
+    from adapters.netlify_runner import deploy_to_netlify
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    with pytest.raises(ValueError):
+        deploy_to_netlify(
+            ws,
+            tmp_path / "DEPLOY.json",
+            deploy_approved=True,
+            site_id="bad;whoami",
+            executable="netlify.cmd",
+        )
+
+
 def test_validate_semgrep_config_blocks_urls_and_injection(tmp_path: Path) -> None:
     assert validate_semgrep_config("auto", tmp_path) == "auto"
     assert validate_semgrep_config("p/python", tmp_path) == "p/python"

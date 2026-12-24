@@ -12,7 +12,9 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
+from adapters.netlify_runner import deploy_to_netlify, is_netlify_available
 from adapters.opencode_runner import load_prompt_template
+from adapters.vercel_runner import DeployReport
 from orchestrator.gates import Gate
 from orchestrator.state import RunPhase, RunRecord, RunStore, atomic_write_text, resolve_run_dir
 
@@ -46,6 +48,8 @@ class PipelineDeps:
     security_fn: Callable[..., Any]
     pr_review_fn: Callable[..., Any]
     deploy_fn: Callable[..., Any]
+    netlify_deploy_fn: Callable[..., Any] | None = None
+    netlify_available_fn: Callable[[], bool] | None = None
 
 
 def detect_build_command(workspace_dir: Path) -> tuple[str, list[str] | None]:
@@ -160,6 +164,68 @@ def _prepare_workspace(run_dir: Path) -> Path:
     return ws_dir
 
 
+def _attempt_entry(provider: str, rep: DeployReport, *, skipped: bool = False) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "succeeded": rep.succeeded,
+        "exit_code": rep.exit_code,
+        "live_url": rep.live_url,
+        "error": rep.error,
+        "skipped": skipped,
+    }
+
+
+def deploy_with_provider(
+    ws_dir: Path,
+    report_path: Path,
+    *,
+    deploy_provider: str,
+    deploy_approved: bool,
+    deps: PipelineDeps,
+) -> DeployReport:
+    """Route deployment across Vercel and Netlify with auto fallback and full attempt logging."""
+    provider = deploy_provider if deploy_provider in {"auto", "vercel", "netlify"} else "auto"
+    netlify_fn = deps.netlify_deploy_fn or deploy_to_netlify
+    netlify_ready = deps.netlify_available_fn or is_netlify_available
+    attempts: list[dict[str, Any]] = []
+
+    if provider == "netlify":
+        rep = netlify_fn(ws_dir, report_path, deploy_approved=deploy_approved)
+        attempts.append(_attempt_entry("netlify", rep))
+        merged = rep.model_copy(update={"provider": "netlify", "attempts": attempts})
+        atomic_write_text(report_path, merged.model_dump_json(indent=2))
+        return merged
+
+    vercel_rep = deps.deploy_fn(ws_dir, report_path, deploy_approved=deploy_approved)
+    attempts.append(_attempt_entry("vercel", vercel_rep))
+    if vercel_rep.succeeded and vercel_rep.live_url:
+        merged = vercel_rep.model_copy(update={"provider": "vercel", "attempts": attempts})
+        atomic_write_text(report_path, merged.model_dump_json(indent=2))
+        return merged
+
+    if provider == "auto":
+        if netlify_ready():
+            nl_rep = netlify_fn(ws_dir, report_path, deploy_approved=deploy_approved)
+            attempts.append(_attempt_entry("netlify", nl_rep))
+            merged = nl_rep.model_copy(update={"provider": "netlify", "attempts": attempts})
+            atomic_write_text(report_path, merged.model_dump_json(indent=2))
+            return merged
+        attempts.append(
+            {
+                "provider": "netlify",
+                "succeeded": False,
+                "exit_code": None,
+                "live_url": None,
+                "error": "Netlify CLI not installed locally; fallback skipped.",
+                "skipped": True,
+            }
+        )
+
+    merged = vercel_rep.model_copy(update={"provider": "vercel", "attempts": attempts})
+    atomic_write_text(report_path, merged.model_dump_json(indent=2))
+    return merged
+
+
 def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRecord:
     """Execute exactly one automated pipeline phase transition."""
     run_dir = resolve_run_dir(store.runs_root, rec.run_id)
@@ -182,6 +248,7 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
                 rec.run_id,
                 RunPhase.BUILD_CHECK,
                 note=f"Coding succeeded ({len(getattr(res, 'changed_files', []))} file(s) changed).",
+                updates={"last_error": None},
             )
         retries = store.increment_retry(rec.run_id, "code_retries")
         err = res.error or "OpenCode execution failed."
@@ -267,19 +334,25 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
     if rec.phase == RunPhase.DEPLOYING:
         decisions = store.list_gate_decisions(rec.run_id)
         approved = any(d["gate"] == Gate.DEPLOY_REVIEW.value and d["approved"] for d in decisions)
-        dep = deps.deploy_fn(ws_dir, run_dir / "DEPLOY.json", deploy_approved=approved)
+        dep = deploy_with_provider(
+            ws_dir,
+            run_dir / "DEPLOY.json",
+            deploy_provider=rec.deploy_provider,
+            deploy_approved=approved,
+            deps=deps,
+        )
         if dep.succeeded and dep.live_url:
             return store.transition(
                 rec.run_id,
                 RunPhase.DEPLOYED,
-                note=f"Deployed to {dep.live_url}",
-                updates={"deploy_url": dep.live_url},
+                note=f"Deployed via {dep.provider} to {dep.live_url}",
+                updates={"deploy_url": dep.live_url, "last_error": None},
             )
         return store.transition(
             rec.run_id,
             RunPhase.FAILED,
-            note="Deployment failed.",
-            updates={"last_error": dep.error or "Vercel deploy failed."},
+            note=f"Deployment failed ({dep.provider}).",
+            updates={"last_error": dep.error or f"{dep.provider} deploy failed."},
         )
 
     raise ValueError(f"Cannot advance automatically from phase '{rec.phase.value}'.")
