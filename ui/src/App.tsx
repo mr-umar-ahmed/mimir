@@ -157,6 +157,28 @@ export function App() {
                   onOpenStudio={() => setViewMode("studio")}
                 />
 
+                {vm.selectedRun.model_warning && (
+                  <div className="rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2.5 text-xs text-[#FCD34D]">
+                    {vm.selectedRun.model_warning}
+                  </div>
+                )}
+
+                {vm.selectedRun.backend_hosting === "local_only" &&
+                  (vm.selectedRun.local_commands?.length ?? 0) > 0 && (
+                    <section className="rounded-md border border-[#F59E0B]/35 bg-[#111114] px-4 py-3 text-xs">
+                      <p className="font-medium text-[#FCD34D]">
+                        Backend is local-only (static hosting serves frontend preview only)
+                      </p>
+                      <ul className="mt-2 space-y-1 font-mono text-[#E4E4E7]">
+                        {vm.selectedRun.local_commands!.map((cmd) => (
+                          <li key={cmd} className="rounded-sm border border-[#26262C] bg-[#18181C] px-2.5 py-1.5">
+                            {cmd}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+
                 <PipelineStepper
                   run={vm.selectedRun}
                   busyAction={vm.busyAction}

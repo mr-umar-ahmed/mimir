@@ -272,6 +272,41 @@ def test_netlify_runner_rejects_unsafe_site_id(tmp_path: Path) -> None:
         )
 
 
+def test_netlify_runner_uses_custom_publish_dir_and_metadata(tmp_path: Path) -> None:
+    from adapters.netlify_runner import deploy_to_netlify
+
+    ws = tmp_path / "workspace"
+    dist = ws / "frontend" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<h1>Built</h1>", encoding="utf-8")
+
+    def fake_run(args, **kwargs):
+        assert kwargs["shell"] is False
+        assert args == ["netlify.cmd", "deploy", "--prod", "--json", "--dir", str(dist.resolve())]
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=json.dumps({"ssl_url": "https://fs-preview.netlify.app"}),
+            stderr="",
+        )
+
+    rep = deploy_to_netlify(
+        ws,
+        tmp_path / "DEPLOY.json",
+        deploy_approved=True,
+        publish_dir=dist,
+        backend_hosting="local_only",
+        local_commands=["cd backend && npm install && npm start"],
+        warning="Backend is local only.",
+        executable="netlify.cmd",
+        runner=fake_run,
+    )
+    assert rep.succeeded is True
+    assert rep.backend_hosting == "local_only"
+    assert rep.publish_dir == str(dist.resolve())
+    assert rep.warning == "Backend is local only."
+
+
 def test_validate_semgrep_config_blocks_urls_and_injection(tmp_path: Path) -> None:
     assert validate_semgrep_config("auto", tmp_path) == "auto"
     assert validate_semgrep_config("p/python", tmp_path) == "p/python"

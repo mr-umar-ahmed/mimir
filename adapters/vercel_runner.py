@@ -21,6 +21,10 @@ class DeployReport(BaseModel):
     provider: str = "vercel"
     exit_code: int | None
     live_url: str | None = None
+    publish_dir: str | None = None
+    backend_hosting: str | None = None
+    local_commands: list[str] = []
+    warning: str | None = None
     command: list[str]
     error: str | None = None
     attempts: list[dict[str, Any]] = []
@@ -59,20 +63,29 @@ def deploy_to_vercel(
     report_path: Path,
     *,
     deploy_approved: bool,
+    publish_dir: Path | None = None,
+    backend_hosting: str | None = None,
+    local_commands: list[str] | None = None,
+    warning: str | None = None,
     timeout_s: int = 300,
     executable: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> DeployReport:
-    """Deploy workspace_dir to Vercel production only when DEPLOY_REVIEW gate approved."""
+    """Deploy workspace_dir (or contained publish_dir) to Vercel production only when approved."""
     if not deploy_approved:
         raise PermissionError("Refusing to deploy: DEPLOY_REVIEW approval gate has not been approved.")
+
+    ws_root = workspace_dir.resolve()
+    target_dir = (publish_dir or ws_root).resolve()
+    if not target_dir.is_relative_to(ws_root):
+        raise ValueError("Deploy publish_dir escapes workspace directory.")
 
     exe = resolve_vercel_executable(executable)
     cmd = [exe, "--prod", "--yes"]
     try:
         completed = runner(
             cmd,
-            cwd=str(workspace_dir.resolve()),
+            cwd=str(target_dir),
             shell=False,
             capture_output=True,
             text=True,
@@ -85,6 +98,10 @@ def deploy_to_vercel(
         report = DeployReport(
             succeeded=False,
             exit_code=None,
+            publish_dir=str(target_dir),
+            backend_hosting=backend_hosting,
+            local_commands=list(local_commands or []),
+            warning=warning,
             command=cmd,
             error=f"Vercel CLI executable not found: {exe}",
         )
@@ -92,6 +109,10 @@ def deploy_to_vercel(
         report = DeployReport(
             succeeded=False,
             exit_code=None,
+            publish_dir=str(target_dir),
+            backend_hosting=backend_hosting,
+            local_commands=list(local_commands or []),
+            warning=warning,
             command=cmd,
             error=f"Vercel deployment timed out after {timeout_s}s.",
         )
@@ -110,6 +131,10 @@ def deploy_to_vercel(
             succeeded=ok,
             exit_code=completed.returncode,
             live_url=live_url,
+            publish_dir=str(target_dir),
+            backend_hosting=backend_hosting,
+            local_commands=list(local_commands or []),
+            warning=warning,
             command=cmd,
             error=error,
         )

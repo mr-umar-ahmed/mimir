@@ -110,3 +110,20 @@ def test_prepare_complex_worktree_stays_isolated_inside_run_dir(tmp_path: Path) 
         wt_path = Path(result["worktree_path"]).resolve()
         assert wt_path.is_relative_to(run_dir.resolve())
         assert wt_path.exists()
+
+
+def test_kanban_fullstack_spec_classified_complex_with_3b_warning() -> None:
+    kanban_text = (
+        "TaskFlow Full-Stack Kanban Board. DO NOT build a single index.html file. "
+        "Backend (/backend): Node.js + Express REST API persisting to backend/data/db.json. "
+        "Frontend (/frontend): React (Vite) + Tailwind CSS communicating via fetch."
+    )
+    assert classify_complexity(kanban_text) == "complex"
+    route = select_route(kanban_text, available_models=["qwen2.5-coder:3b", "llama3.2:1b"])
+    assert route.complexity == "complex"
+    spec = parse_research_to_spec("TaskFlow Full-Stack Kanban Board", kanban_text)
+    plan = build_plan_from_spec(spec, route)
+    assert plan.complexity == "COMPLEX"
+    assert plan.complexity_score >= 60
+    assert plan.model_warning is not None
+    assert "3b" in plan.model_warning.lower()
