@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable
@@ -81,12 +83,18 @@ def detect_build_command(workspace_dir: Path) -> tuple[str, list[str] | None]:
     return "no_build_step", None
 
 
+_JS_SCRIPT_TYPES = frozenset({"", "text/javascript", "application/javascript", "module"})
+
+
 class _StaticAssetParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.local_refs: list[str] = []
+        self.inline_scripts: list[tuple[str, str]] = []
         self._in_body = False
         self._in_script = False
+        self._script_type = ""
+        self._script_chunks: list[str] = []
         self.has_body_text = False
         self.has_inline_script = False
 
@@ -101,6 +109,8 @@ class _StaticAssetParser(HTMLParser):
                 self.local_refs.append(src)
             else:
                 self._in_script = True
+                self._script_type = attr_map.get("type", "").split(";", 1)[0].strip().lower()
+                self._script_chunks = []
         elif lower == "link":
             rel = attr_map.get("rel", "").lower()
             href = attr_map.get("href", "")
@@ -111,17 +121,51 @@ class _StaticAssetParser(HTMLParser):
         lower = tag.lower()
         if lower == "body":
             self._in_body = False
-        elif lower == "script":
+        elif lower == "script" and self._in_script:
+            code = "".join(self._script_chunks)
+            if code.strip():
+                self.has_inline_script = True
+                if self._script_type in _JS_SCRIPT_TYPES:
+                    self.inline_scripts.append((self._script_type, code))
             self._in_script = False
+            self._script_type = ""
+            self._script_chunks = []
 
     def handle_data(self, data: str) -> None:
-        if self._in_script and data.strip():
-            self.has_inline_script = True
+        if self._in_script:
+            self._script_chunks.append(data)
         elif self._in_body and data.strip():
             self.has_body_text = True
 
 
-def _validate_static_html(workspace_dir: Path) -> BuildCheckResult:
+def _validate_inline_scripts(
+    html_name: str,
+    inline_scripts: list[tuple[str, str]],
+    *,
+    cwd: Path,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[str]:
+    errors: list[str] = []
+    for idx, (script_type, code) in enumerate(inline_scripts, start=1):
+        suffix = ".mjs" if script_type == "module" else ".js"
+        fd, tmp_name = tempfile.mkstemp(prefix=".mimir_inline_", suffix=suffix)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(code)
+            ok, err = run_node_syntax_check(tmp_path, cwd=cwd, runner=runner)
+            if not ok:
+                errors.append(f"{html_name}: inline script #{idx} {err or 'syntax error'}")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    return errors
+
+
+def _validate_static_html(
+    workspace_dir: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> BuildCheckResult:
     ws_root = workspace_dir.resolve()
     html_files = [p for p in workspace_dir.glob("*.html") if p.is_file() and p.stat().st_size > 0]
     if not html_files:
@@ -133,6 +177,7 @@ def _validate_static_html(workspace_dir: Path) -> BuildCheckResult:
             error="All HTML files are empty.",
         )
     problems: list[str] = []
+    checked_scripts = 0
     for html_path in html_files:
         parser = _StaticAssetParser()
         parser.feed(html_path.read_text(encoding="utf-8", errors="replace"))
@@ -150,6 +195,16 @@ def _validate_static_html(workspace_dir: Path) -> BuildCheckResult:
                 problems.append(f"{html_path.name}: missing or empty local asset: {ref}")
         if not parser.has_body_text and not parser.has_inline_script and not parser.local_refs:
             problems.append(f"{html_path.name}: body has no visible content or script")
+        if parser.inline_scripts:
+            checked_scripts += len(parser.inline_scripts)
+            problems.extend(
+                _validate_inline_scripts(
+                    html_path.name,
+                    parser.inline_scripts,
+                    cwd=ws_root,
+                    runner=runner,
+                )
+            )
     if problems:
         return BuildCheckResult(
             passed=False,
@@ -164,7 +219,7 @@ def _validate_static_html(workspace_dir: Path) -> BuildCheckResult:
         kind="static_html_check",
         command=[],
         exit_code=0,
-        output_tail=f"Validated {len(html_files)} HTML file(s) and local asset references.",
+        output_tail=f"Validated {len(html_files)} HTML file(s), local asset references, and {checked_scripts} inline script(s).",
     )
 
 
@@ -319,7 +374,7 @@ def run_build_check(
         if kind == "fullstack_check":
             result = _run_fullstack_check(workspace_dir, timeout_s=timeout_s, runner=runner)
         elif kind == "static_html_check":
-            result = _validate_static_html(workspace_dir)
+            result = _validate_static_html(workspace_dir, runner=runner)
         else:
             result = BuildCheckResult(
                 passed=False,

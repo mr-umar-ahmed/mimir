@@ -470,3 +470,52 @@ def test_manual_proceed_fails_to_needs_human_review_when_no_build_target(tmp_pat
         assert res2.json()["phase"] == "NEEDS_HUMAN_REVIEW"
         assert "NO_BUILD_TARGET" in (res2.json()["last_error"] or "")
         assert deploy_called["count"] == 0
+
+
+def test_static_html_check_validates_inline_script_syntax(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_ok"
+    ws.mkdir()
+    (ws / "index.html").write_text(
+        '<!doctype html><html><body><h1>Notes</h1>'
+        '<script type="application/json">{"key": "value"}</script>'
+        '<script>const items = [1, 2]; console.log(items.length);</script>'
+        '</body></html>',
+        encoding="utf-8",
+    )
+    ok_res = run_build_check(ws, tmp_path / "BUILD_OK.json")
+    assert ok_res.passed is True
+    assert ok_res.kind == "static_html_check"
+
+    ws_bad = tmp_path / "ws_bad"
+    ws_bad.mkdir()
+    (ws_bad / "index.html").write_text(
+        '<!doctype html><html><body><h1>Broken</h1>'
+        '<script>\nconst ok = 1;\nfunction broken( {\n</script>'
+        '</body></html>',
+        encoding="utf-8",
+    )
+    bad_res = run_build_check(ws_bad, tmp_path / "BUILD_BAD.json")
+    assert bad_res.passed is False
+    assert bad_res.kind == "static_html_check"
+    assert bad_res.error is not None and "syntax" in bad_res.error.lower()
+
+    ws_mod = tmp_path / "ws_mod"
+    ws_mod.mkdir()
+    seen_suffixes: list[str] = []
+
+    def spy_node(args, **kwargs):
+        assert kwargs["shell"] is False
+        seen_suffixes.append(Path(args[2]).suffix)
+        assert Path(args[2]).exists()
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    (ws_mod / "index.html").write_text(
+        '<!doctype html><html><body><h1>Mod</h1>'
+        '<script type="module">export const x = 1;</script>'
+        '<script src="https://example.com/skip.js"></script>'
+        '</body></html>',
+        encoding="utf-8",
+    )
+    mod_res = run_build_check(ws_mod, tmp_path / "BUILD_MOD.json", runner=spy_node)
+    assert mod_res.passed is True
+    assert seen_suffixes == [".mjs"]
