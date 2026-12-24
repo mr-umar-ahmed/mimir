@@ -36,6 +36,7 @@ export function UpgradeUiModal({
   const [styleSource, setStyleSource] = useState<StyleSource>("auto");
   const [palette, setPalette] = useState<string>("random");
   const [splineUrl, setSplineUrl] = useState("");
+  const [includeHero3d, setIncludeHero3d] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const submitLockRef = useRef(false);
 
@@ -74,6 +75,7 @@ export function UpgradeUiModal({
         style_source: styleSource,
         palette: palette === "random" ? undefined : palette,
         spline_url: trimmedUrl || undefined,
+        include_hero_3d: includeHero3d,
       });
       if (ok) {
         setSplineUrl("");
@@ -190,9 +192,24 @@ export function UpgradeUiModal({
               className="mt-1.5 w-full rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2 font-mono text-xs text-[#F4F4F5] placeholder:text-[#71717A]"
             />
             <p className="mt-1 text-[11px] text-[#71717A]">
-              Leave blank (or if offline/unreachable) to inject a self-contained coded 3D wireframe centerpiece.
+              Leave blank (or if offline/unreachable) to fall back to a coded 3D wireframe centerpiece when Hero 3D is enabled.
             </p>
           </div>
+
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2.5">
+            <input
+              type="checkbox"
+              checked={includeHero3d}
+              onChange={(e) => setIncludeHero3d(e.target.checked)}
+              className="mt-0.5 accent-[#F4F4F5]"
+            />
+            <span className="text-xs leading-relaxed text-[#E4E4E7]">
+              Include full hero &amp; 3D centerpiece
+              <span className="block text-[11px] text-[#9CA3AF]">
+                Default off for utility apps (notes, todo, timer, dashboard) so controls stay above the fold with a compact header bar.
+              </span>
+            </span>
+          </label>
 
           {localError && (
             <p className="rounded-md border border-[#EF4444]/35 bg-[#EF4444]/10 px-3 py-2 text-xs text-[#FCA5A5]">

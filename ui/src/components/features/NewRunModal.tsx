@@ -1,23 +1,36 @@
 import { type FormEvent, useState } from "react";
 import { X } from "lucide-react";
 import { Button } from "../ui/Button";
-import type { CreateRunPayload, DeployProvider } from "../../types/mimir";
+import type { CreateRunPayload, DeployProvider, RunStack } from "../../types/mimir";
 
 interface NewRunModalProps {
   open: boolean;
   busy: boolean;
+  availableModels?: string[];
   onClose: () => void;
   onSubmit: (payload: CreateRunPayload) => Promise<boolean>;
 }
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
+const MULTIFILE_STACKS: ReadonlySet<RunStack> = new Set([
+  "react_vite",
+  "fullstack_react_express",
+  "python_fastapi",
+]);
 
-export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps) {
+export function NewRunModal({
+  open,
+  busy,
+  availableModels = [],
+  onClose,
+  onSubmit,
+}: NewRunModalProps) {
   const [slug, setSlug] = useState("");
   const [projectName, setProjectName] = useState("");
   const [researchInput, setResearchInput] = useState("");
   const [allowFallbackWrites, setAllowFallbackWrites] = useState(false);
   const [deployProvider, setDeployProvider] = useState<DeployProvider>("auto");
+  const [stack, setStack] = useState<RunStack>("auto");
   const [validationError, setValidationError] = useState<string | null>(null);
 
   if (!open) return null;
@@ -43,6 +56,7 @@ export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps)
       research_input: trimmedSpec,
       allow_fallback_writes: allowFallbackWrites,
       deploy_provider: deployProvider,
+      stack,
     });
     if (ok) {
       setSlug("");
@@ -50,6 +64,7 @@ export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps)
       setResearchInput("");
       setAllowFallbackWrites(false);
       setDeployProvider("auto");
+      setStack("auto");
       onClose();
     }
   }
@@ -120,21 +135,51 @@ export function NewRunModal({ open, busy, onClose, onSubmit }: NewRunModalProps)
             />
           </div>
 
-          <div>
-            <label htmlFor="deploy-provider" className="block text-xs font-medium text-[#E4E4E7]">
-              Deploy provider
-            </label>
-            <select
-              id="deploy-provider"
-              value={deployProvider}
-              onChange={(e) => setDeployProvider(e.target.value as DeployProvider)}
-              className="mt-1.5 w-full rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2 text-xs text-[#F4F4F5]"
-            >
-              <option value="auto">auto (Vercel first, Netlify fallback)</option>
-              <option value="vercel">vercel (Vercel only)</option>
-              <option value="netlify">netlify (Netlify only)</option>
-            </select>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="stack-selector" className="block text-xs font-medium text-[#E4E4E7]">
+                Tech stack / language
+              </label>
+              <select
+                id="stack-selector"
+                value={stack}
+                onChange={(e) => setStack(e.target.value as RunStack)}
+                className="mt-1.5 w-full rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2 text-xs text-[#F4F4F5]"
+              >
+                <option value="auto">auto (infer from spec)</option>
+                <option value="html">html (single self-contained file)</option>
+                <option value="react_vite">react_vite (multi-file SPA)</option>
+                <option value="fullstack_react_express">fullstack_react_express (React + Express)</option>
+                <option value="python_fastapi">python_fastapi (FastAPI + static UI)</option>
+              </select>
+              <p className="mt-1 text-[11px] text-[#71717A]">
+                Multi-file stacks run file-by-file via phased_coder.py.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="deploy-provider" className="block text-xs font-medium text-[#E4E4E7]">
+                Deploy provider
+              </label>
+              <select
+                id="deploy-provider"
+                value={deployProvider}
+                onChange={(e) => setDeployProvider(e.target.value as DeployProvider)}
+                className="mt-1.5 w-full rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2 text-xs text-[#F4F4F5]"
+              >
+                <option value="auto">auto (Vercel first, Netlify fallback)</option>
+                <option value="vercel">vercel (Vercel only)</option>
+                <option value="netlify">netlify (Netlify only)</option>
+              </select>
+            </div>
           </div>
+
+          {MULTIFILE_STACKS.has(stack) &&
+            !availableModels.some((m) => m.includes("7b") || m.includes("14b") || m.includes("32b")) && (
+              <div className="rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-[11px] text-[#FCD34D]">
+                Multi-file stack selected on CPU-only qwen2.5-coder:3b. Generation runs via phased_coder.py, but 3B models may need retries or Studio edits.
+              </div>
+            )}
 
           <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-[#26262C] bg-[#18181C] px-3 py-2.5">
             <input

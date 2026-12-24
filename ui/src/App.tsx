@@ -131,6 +131,9 @@ export function App() {
                         {vm.selectedRun.run_id}
                       </h1>
                       <Badge>{formatComplexityLabel(vm.selectedRun.complexity)}</Badge>
+                      {vm.selectedRun.stack && vm.selectedRun.stack !== "auto" && (
+                        <Badge tone="neutral">{vm.selectedRun.stack}</Badge>
+                      )}
                       <EtaBadge run={vm.selectedRun} />
                       {vm.selectedRun.current_progress && (
                         <Badge tone="neutral">{vm.selectedRun.current_progress}</Badge>
@@ -243,6 +246,7 @@ export function App() {
       <NewRunModal
         open={modalOpen}
         busy={vm.busyAction === "create"}
+        availableModels={vm.health?.ollama_models ?? []}
         onClose={() => setModalOpen(false)}
         onSubmit={vm.createRun}
       />

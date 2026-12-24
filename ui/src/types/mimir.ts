@@ -16,6 +16,12 @@ export type RunPhase =
 
 export type GateName = "SPEC_REVIEW" | "SECURITY_REVIEW" | "DEPLOY_REVIEW";
 export type DeployProvider = "auto" | "vercel" | "netlify";
+export type RunStack =
+  | "auto"
+  | "html"
+  | "react_vite"
+  | "fullstack_react_express"
+  | "python_fastapi";
 export type StyleSource = "auto" | "21st_dev" | "react_bits" | "spline";
 export type IteratePreset =
   | "improve_ui"
@@ -103,6 +109,7 @@ export interface RunSummary {
   allow_fallback_writes: boolean;
   execution_mode: string;
   deploy_provider: DeployProvider;
+  stack?: RunStack;
   worktree_path: string | null;
   deploy_url: string | null;
   last_error: string | null;
@@ -146,6 +153,7 @@ export interface CreateRunPayload {
   max_retries?: number;
   allow_fallback_writes: boolean;
   deploy_provider: DeployProvider;
+  stack: RunStack;
 }
 
 export interface UpgradeUIPayload {
@@ -153,6 +161,7 @@ export interface UpgradeUIPayload {
   spline_url?: string;
   palette?: string;
   style_source: StyleSource;
+  include_hero_3d?: boolean;
 }
 
 export interface HelperChatMessage {

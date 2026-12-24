@@ -127,3 +127,38 @@ def test_kanban_fullstack_spec_classified_complex_with_3b_warning() -> None:
     assert plan.complexity_score >= 60
     assert plan.model_warning is not None
     assert "3b" in plan.model_warning.lower()
+
+
+def test_explicit_stack_routes_multifile_stacks_to_phased_and_keeps_html_simple() -> None:
+    html_spec = parse_research_to_spec("Simple Notes", "Build a notes app.")
+    html_route = select_route("Build a notes app.", stack="html", available_models=["qwen2.5-coder:3b", "llama3.2:1b"])
+    html_plan = build_plan_from_spec(html_spec, html_route)
+    assert html_route.stack == "html"
+    assert html_plan.complexity == "SIMPLE"
+    assert html_plan.execution_mode == "single_agent"
+    assert html_plan.verification_command == "static_check"
+
+    vite_spec = parse_research_to_spec("React Notes", "Build a notes app.")
+    vite_route = select_route("Build a notes app.", stack="react_vite", available_models=["qwen2.5-coder:3b", "llama3.2:1b"])
+    vite_plan = build_plan_from_spec(vite_spec, vite_route)
+    assert vite_route.stack == "react_vite"
+    assert vite_plan.complexity == "COMPLEX"
+    assert vite_plan.verification_command == "npm run build"
+    assert vite_plan.manifest == [
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/main.jsx",
+        "src/index.css",
+        "src/App.jsx",
+        "README.md",
+    ]
+    assert vite_plan.model_warning is not None
+
+    fa_spec = parse_research_to_spec("Notes API", "Build a notes service.")
+    fa_route = select_route("Build a notes service.", stack="python_fastapi", available_models=["qwen2.5-coder:3b", "llama3.2:1b"])
+    fa_plan = build_plan_from_spec(fa_spec, fa_route)
+    assert fa_route.stack == "python_fastapi"
+    assert fa_plan.complexity == "COMPLEX"
+    assert fa_plan.verification_command == "py_compile"
+    assert fa_plan.manifest == ["requirements.txt", "main.py", "static/index.html", "README.md"]

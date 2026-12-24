@@ -82,7 +82,7 @@ def _run_coding_phase(store: RunStore, rec: RunRecord, run_dir: Path, ws_dir: Pa
     store.update_fields(rec.run_id, coding_started_at=started_at)
     t0 = time.perf_counter()
 
-    if rec.complexity == "complex" and deps.phased_fn is not None:
+    if (rec.complexity == "complex" or rec.stack in {"react_vite", "fullstack_react_express", "python_fastapi"}) and deps.phased_fn is not None:
         spec_text = (run_dir / "SPEC.md").read_text(encoding="utf-8", errors="replace") if (run_dir / "SPEC.md").exists() else ""
         manifest: list[str] | None = None
         plan_file = run_dir / "PLAN.json"
@@ -97,15 +97,27 @@ def _run_coding_phase(store: RunStore, rec: RunRecord, run_dir: Path, ws_dir: Pa
         def _on_progress(msg: str) -> None:
             store.add_log(rec.run_id, "INFO", RunPhase.CODING, msg)
 
-        res = deps.phased_fn(
-            ws_dir,
-            run_dir,
-            project_name=rec.project_name,
-            spec_text=spec_text,
-            coder_model=rec.coder_model,
-            manifest=manifest,
-            progress_cb=_on_progress,
-        )
+        try:
+            res = deps.phased_fn(
+                ws_dir,
+                run_dir,
+                project_name=rec.project_name,
+                spec_text=spec_text,
+                coder_model=rec.coder_model,
+                manifest=manifest,
+                stack=rec.stack,
+                progress_cb=_on_progress,
+            )
+        except TypeError:
+            res = deps.phased_fn(
+                ws_dir,
+                run_dir,
+                project_name=rec.project_name,
+                spec_text=spec_text,
+                coder_model=rec.coder_model,
+                manifest=manifest,
+                progress_cb=_on_progress,
+            )
     else:
         extra = f"\nPrevious error to fix:\n{rec.last_error[:1000]}" if rec.last_error else ""
         prompt = load_prompt_template("coder", project_name=rec.project_name, extra_context=extra)
