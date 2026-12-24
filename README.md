@@ -52,6 +52,11 @@ pytest -v
 
 # 5. Start the orchestrator strictly on loopback (127.0.0.1:8787)
 uvicorn orchestrator.main:app --host 127.0.0.1 --port 8787
+
+# 6. (Optional) Start the dark-mode Operator Dashboard in a second PowerShell window
+cd E:\PROJECTS\MIMIR\mimir\ui
+npm install
+npm run dev   # http://127.0.0.1:5173 (scoped CORS enabled)
 ```
 
 ## API Workflow & Human-in-the-Loop Gates

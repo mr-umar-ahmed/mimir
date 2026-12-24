@@ -192,3 +192,49 @@ def test_optional_api_token_and_invalid_run_id(tmp_path: Path) -> None:
             json={"run_id": "CON", "project_name": "Bad", "research_input": "hello"},
         )
         assert bad.status_code in (400, 422)
+
+
+def test_cors_scoped_to_local_vite_origins_and_artifact_reader(tmp_path: Path) -> None:
+    app = _make_stub_app(tmp_path)
+    with TestClient(app) as client:
+        allowed = client.options(
+            "/runs",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type, Authorization",
+            },
+        )
+        assert allowed.status_code == 200
+        assert allowed.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+        disallowed = client.options(
+            "/runs",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert disallowed.headers.get("access-control-allow-origin") is None
+
+        client.post(
+            "/runs",
+            json={
+                "run_id": "art-001",
+                "project_name": "Artifact View",
+                "research_input": "Build a static landing page.",
+            },
+        )
+        spec_res = client.get("/runs/art-001/artifacts/spec")
+        assert spec_res.status_code == 200
+        assert spec_res.json()["filename"] == "SPEC.md"
+        assert "# Artifact View" in spec_res.json()["content"]
+
+        plan_res = client.get("/runs/art-001/artifacts/plan")
+        assert plan_res.status_code == 200
+        assert plan_res.json()["filename"] == "PLAN.json"
+
+        bad_name = client.get("/runs/art-001/artifacts/..%2Fsecret")
+        assert bad_name.status_code in (400, 404)
+        unknown = client.get("/runs/art-001/artifacts/env")
+        assert unknown.status_code == 404

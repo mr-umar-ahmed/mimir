@@ -24,3 +24,9 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Frontend build outputs & deps
+ui/node_modules/
+ui/dist/
+ui/.vite/
+
