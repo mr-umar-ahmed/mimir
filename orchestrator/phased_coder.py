@@ -40,6 +40,25 @@ _FULLSTACK_MANIFEST = (
     "README.md",
 )
 
+_STACK_MANIFESTS: dict[str, tuple[str, ...]] = {
+    "react_vite": (
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/main.jsx",
+        "src/index.css",
+        "src/App.jsx",
+        "README.md",
+    ),
+    "fullstack_react_express": _FULLSTACK_MANIFEST,
+    "python_fastapi": (
+        "requirements.txt",
+        "main.py",
+        "static/index.html",
+        "README.md",
+    ),
+}
+
 
 class PhasedProgress(BaseModel):
     project_name: str
@@ -71,24 +90,29 @@ def build_file_manifest(
     project_name: str,
     target_files: list[str] | None = None,
     *,
+    stack: str = "auto",
     max_files: int = _MAX_MANIFEST_FILES,
 ) -> list[str]:
-    """Build a deterministic, strictly safe ordered file manifest for COMPLEX runs."""
+    """Build a deterministic, strictly safe ordered file manifest for phased codegen."""
     cap = max(1, min(max_files, _MAX_MANIFEST_FILES))
     lowered = f"{project_name}\n{spec_text}".lower()
-    is_split_fullstack = ("backend" in lowered and "frontend" in lowered) or (
-        "express" in lowered and ("react" in lowered or "vite" in lowered)
-    )
+    if stack in _STACK_MANIFESTS:
+        seed = list(_STACK_MANIFESTS[stack])
+    else:
+        is_split_fullstack = ("backend" in lowered and "frontend" in lowered) or (
+            "express" in lowered and ("react" in lowered or "vite" in lowered)
+        )
+        seed = list(_FULLSTACK_MANIFEST) if is_split_fullstack else []
     ordered: list[str] = []
-    seed = list(_FULLSTACK_MANIFEST) if is_split_fullstack else []
     for item in seed:
         if item != "README.md" and item not in ordered:
             ordered.append(item)
 
-    for raw in target_files or []:
-        safe = _sanitize_rel_path(raw)
-        if safe and safe != "README.md" and safe not in ordered:
-            ordered.append(safe)
+    if stack not in _STACK_MANIFESTS:
+        for raw in target_files or []:
+            safe = _sanitize_rel_path(raw)
+            if safe and safe != "README.md" and safe not in ordered:
+                ordered.append(safe)
 
     if not ordered:
         ordered = ["index.html", "app.css", "app.js"]
@@ -182,6 +206,11 @@ def validate_generated_file(
                 return False, err or f"JS syntax error in {rel_path}"
         finally:
             tmp_path.unlink(missing_ok=True)
+    elif lower.endswith(".py"):
+        try:
+            compile(content, rel_path, "exec")
+        except SyntaxError as exc:
+            return False, f"Python syntax error in {rel_path}: {exc.msg} (line {exc.lineno})"
     elif lower.endswith(".html"):
         if "<html" not in content.lower() and "<!doctype" not in content.lower() and "<div" not in content.lower():
             return False, f"HTML file {rel_path} appears incomplete."
@@ -268,13 +297,20 @@ def run_phased_codegen(
     spec_text: str,
     coder_model: str,
     manifest: list[str] | None = None,
+    stack: str = "auto",
     max_retries_per_file: int = 2,
     generate_file_fn: Callable[..., str] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> OpenCodeResult:
-    """Generate a COMPLEX workspace one validated file at a time with checkpoint/resume."""
-    resolved_manifest = manifest or build_file_manifest(spec_text, project_name)
+    """Generate a multi-file workspace one validated file at a time with checkpoint/resume."""
+    resolved_manifest = manifest or build_file_manifest(spec_text, project_name, stack=stack)
+    if stack == "python_fastapi":
+        stack_contract = "FastAPI server on 127.0.0.1:8000 serving static/index.html."
+    elif stack == "react_vite":
+        stack_contract = "React + Vite SPA on port 5173 building to dist/."
+    else:
+        stack_contract = "backend=5000 (Express REST API /api/*), frontend=5173 (React Vite)."
     progress_path = run_dir / "PHASED_PROGRESS.json"
     progress = _load_or_init_progress(progress_path, project_name, coder_model, resolved_manifest)
     gen_fn = generate_file_fn or _default_ollama_generate
@@ -322,7 +358,7 @@ def run_phased_codegen(
                 f"Project: {project_name}\n"
                 f"Target file: {rel_path}\n"
                 f"Directory layout: {', '.join(resolved_manifest)}\n"
-                f"Ports contract: backend=5000 (Express REST API /api/*), frontend=5173 (React Vite).\n"
+                f"Stack contract: {stack_contract}\n"
                 f"Spec summary:\n{spec_summary}\n"
                 + (f"\nAlready generated files:\n{ctx_summary}\n" if ctx_summary else "")
                 + retry_note

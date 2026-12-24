@@ -14,6 +14,7 @@ def resolve_deploy_target(workspace_dir: Path) -> tuple[Path, str, str | None, l
     """Return (publish_path, publish_rel, backend_hosting, local_commands, warning)."""
     ws_root = workspace_dir.resolve()
     has_backend = (ws_root / "backend" / "package.json").is_file()
+    has_python_api = (ws_root / "main.py").is_file() and (ws_root / "requirements.txt").is_file()
     has_frontend = (ws_root / "frontend" / "package.json").is_file()
     fe_dist = (ws_root / "frontend" / "dist").resolve()
     root_dist = (ws_root / "dist").resolve()
@@ -36,6 +37,18 @@ def resolve_deploy_target(workspace_dir: Path) -> tuple[Path, str, str | None, l
         warning = (
             "Full-stack backend/ detected: static hosting (Netlify/Vercel) serves frontend only. "
             "Run backend/ locally using the listed commands."
+        )
+    elif has_python_api:
+        backend_hosting = "local_only"
+        local_cmds.extend(
+            [
+                "pip install -r requirements.txt",
+                "uvicorn main:app --host 127.0.0.1 --port 8000",
+            ]
+        )
+        warning = (
+            "Python FastAPI backend detected: static hosting cannot execute FastAPI. "
+            "Run locally using the listed uvicorn commands."
         )
     return publish_path, publish_rel, backend_hosting, local_cmds, warning
 

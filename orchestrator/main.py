@@ -26,6 +26,7 @@ from orchestrator.phased_coder import run_phased_codegen
 from orchestrator.pipeline import PipelineDeps, run_build_check, run_build_security_deploy, run_until_gate, step_pipeline
 from orchestrator.ui_upgrade import PALETTES, StyleSource, upgrade_workspace_ui
 from orchestrator.router import (
+    StackType,
     build_plan_from_spec,
     estimate_dev_seconds,
     list_ollama_models,
@@ -72,6 +73,7 @@ class CreateRunRequest(BaseModel):
     max_retries: int = Field(default=3, ge=1, le=5)
     allow_fallback_writes: bool = False
     deploy_provider: Literal["auto", "vercel", "netlify"] = "auto"
+    stack: StackType = "auto"
 
 
 class ApproveGateRequest(BaseModel):
@@ -86,6 +88,7 @@ class UpgradeUIRequest(BaseModel):
     spline_url: str | None = Field(default=None, max_length=512)
     palette: str | None = Field(default=None, max_length=64)
     style_source: StyleSource = "auto"
+    include_hero_3d: bool = False
 
 
 class RunResponse(BaseModel):
@@ -102,6 +105,7 @@ class RunResponse(BaseModel):
     allow_fallback_writes: bool
     execution_mode: str
     deploy_provider: str = "auto"
+    stack: str = "auto"
     worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
@@ -182,6 +186,7 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         allow_fallback_writes=rec.allow_fallback_writes,
         execution_mode=rec.execution_mode,
         deploy_provider=rec.deploy_provider,
+        stack=rec.stack,
         worktree_path=rec.worktree_path,
         deploy_url=rec.deploy_url,
         last_error=rec.last_error,
@@ -301,6 +306,7 @@ def create_app(
             route = select_route(
                 body.research_input,
                 complexity_hint=body.complexity_hint,
+                stack=body.stack,
                 available_models=list_models_impl(),
                 workspace_dir=ws_dir,
             )
@@ -333,6 +339,7 @@ def create_app(
             allow_fallback_writes=body.allow_fallback_writes,
             execution_mode=plan.execution_mode,
             deploy_provider=body.deploy_provider,
+            stack=body.stack,
             worktree_path=plan.worktree_path,
             estimated_dev_seconds_min=est_min,
             estimated_dev_seconds_max=est_max,
@@ -472,6 +479,7 @@ def create_app(
                 style_source=body.style_source,
                 palette_id=body.palette,
                 spline_url=body.spline_url,
+                include_hero_3d=body.include_hero_3d,
                 project_name=rec.project_name,
             )
         except (FileNotFoundError, ValueError) as exc:

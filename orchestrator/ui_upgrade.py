@@ -18,6 +18,26 @@ from orchestrator.state import atomic_write_text
 
 StyleSource = Literal["auto", "21st_dev", "react_bits", "spline"]
 UpgradeMode = Literal["spline_embed", "coded_3d_fallback"]
+LayoutMode = Literal["compact_header", "hero_3d"]
+
+_UTILITY_KEYWORDS = (
+    "notes",
+    "todo",
+    "task",
+    "timer",
+    "pomodoro",
+    "kanban",
+    "dashboard",
+    "calculator",
+    "tracker",
+    "planner",
+    "calendar",
+    "editor",
+    "counter",
+    "converter",
+    "budget",
+    "expense",
+)
 
 _ALLOWED_SPLINE_HOSTS = frozenset({"prod.spline.design", "my.spline.design"})
 _HEX_RE = re.compile(r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
@@ -45,6 +65,8 @@ class PaletteSpec(BaseModel):
 
 class UiUpgradeReport(BaseModel):
     mode: UpgradeMode
+    layout_mode: LayoutMode = "compact_header"
+    include_hero_3d: bool = False
     palette_id: str
     palette: PaletteSpec
     style_source: StyleSource
@@ -222,6 +244,16 @@ def _extract_title(doc: str, fallback: str) -> str:
     return html.escape(raw or fallback, quote=True)
 
 
+def detect_is_utility_app(html_text: str, project_name: str = "") -> bool:
+    """Detect utility/form apps where a large hero would bury controls below the fold."""
+    lower = f"{project_name}\n{html_text}".lower()
+    if any(kw in lower for kw in _UTILITY_KEYWORDS):
+        return True
+    has_input = bool(re.search(r"<(input|textarea|select)\b", lower))
+    has_button = "<button" in lower
+    return has_input and has_button
+
+
 def _build_style_block(pal: PaletteSpec, style_source: StyleSource) -> str:
     spotlight_css = (
         ".mimir-hero::before{content:'';position:absolute;inset:0;pointer-events:none;"
@@ -232,16 +264,70 @@ def _build_style_block(pal: PaletteSpec, style_source: StyleSource) -> str:
     )
     css = (
         f"{_STYLE_START}\n<style>\n"
-        f":root{{--mimir-bg:{pal.bg};--mimir-surface:{pal.surface};--mimir-border:{pal.border};"
-        f"--mimir-text:{pal.text};--mimir-muted:{pal.muted};--mimir-accent:{pal.accent};"
-        f"--mimir-accent-2:{pal.accent_secondary};}}\n"
-        "body{background:var(--mimir-bg)!important;color:var(--mimir-text)!important;}\n"
-        ".mimir-hero{position:relative;overflow:hidden;margin:16px auto 20px;max-width:1120px;"
-        "padding:24px;border:1px solid var(--mimir-border);border-radius:14px;"
+        f":root{{--mimir-bg:{pal.bg};--mimir-surface:{pal.surface};--mimir-input:#141418;"
+        f"--mimir-border:{pal.border};--mimir-text:{pal.text};--mimir-muted:{pal.muted};"
+        f"--mimir-accent:{pal.accent};--mimir-accent-2:{pal.accent_secondary};}}\n"
+        "*,*::before,*::after{box-sizing:border-box;}\n"
+        "html,body{margin:0;padding:0;overflow-x:hidden;max-width:100%;"
+        "background:var(--mimir-bg)!important;color:var(--mimir-text)!important;"
+        "font-family:system-ui,-apple-system,'Segoe UI',sans-serif;line-height:1.5;}\n"
+        "body{padding:0 12px 24px;}\n"
+        "input:not([type='radio']):not([type='checkbox']):not([type='range']):not([type='color']),"
+        "textarea,select{width:100%;max-width:100%;background:var(--mimir-input);"
+        "color:var(--mimir-text);border:1px solid var(--mimir-border);border-radius:8px;"
+        "padding:9px 12px;font:inherit;font-size:0.9rem;outline:none;"
+        "transition:border-color .15s ease,box-shadow .15s ease;}\n"
+        "input::placeholder,textarea::placeholder{color:var(--mimir-muted);}\n"
+        "input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-visible{"
+        "border-color:var(--mimir-accent);outline:none;"
+        "box-shadow:0 0 0 2px color-mix(in srgb,var(--mimir-accent) 30%,transparent);}\n"
+        "textarea{min-height:110px;resize:vertical;}\n"
+        "input[type='radio'],input[type='checkbox']{accent-color:var(--mimir-accent);"
+        "width:15px;height:15px;margin:0 4px 0 0;vertical-align:middle;cursor:pointer;}\n"
+        "label{display:inline-flex;align-items:center;gap:4px;color:var(--mimir-text);font-size:0.875rem;cursor:pointer;}\n"
+        "button,input[type='submit'],input[type='button']{background:var(--mimir-surface);"
+        "color:var(--mimir-text);border:1px solid var(--mimir-border);border-radius:8px;"
+        "padding:8px 14px;font:inherit;font-size:0.875rem;font-weight:500;cursor:pointer;"
+        "transition:border-color .15s ease,background .15s ease;}\n"
+        "button:hover,input[type='submit']:hover,input[type='button']:hover{border-color:var(--mimir-accent);}\n"
+        ".save-button,.btn-primary,.primary-btn,button[type='submit']{"
+        "background:var(--mimir-accent)!important;color:#09090B!important;"
+        "border-color:transparent!important;font-weight:600;}\n"
+        ".cancel-button,.btn-secondary,.secondary-btn{"
+        "background:transparent!important;color:var(--mimir-muted)!important;"
+        "border-color:var(--mimir-border)!important;}\n"
+        ".cancel-button:hover,.btn-secondary:hover,.secondary-btn:hover{"
+        "color:var(--mimir-text)!important;border-color:var(--mimir-muted)!important;}\n"
+        ".container,.editor-preview,.editor,.preview,.header,.filters,.categories,.tags,.chip-row,.notes-list{"
+        "max-width:100%;min-width:0;}\n"
+        ".container{width:min(1120px,100%);margin:0 auto;display:grid;gap:16px;}\n"
+        ".header{max-width:1120px;margin:0 auto 12px;padding:12px 16px;display:flex;flex-wrap:wrap;"
+        "gap:12px;align-items:center;background:var(--mimir-surface)!important;"
+        "border:1px solid var(--mimir-border);border-radius:10px;}\n"
+        ".search-input{margin-bottom:0!important;flex:1 1 220px;}\n"
+        ".filters,.categories,.tags,.chip-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;}\n"
+        ".filter-chip{background:var(--mimir-input)!important;color:var(--mimir-text)!important;"
+        "border:1px solid var(--mimir-border)!important;border-radius:999px!important;"
+        "padding:6px 12px!important;font-size:0.8125rem;}\n"
+        ".filter-chip.active,.filter-chip.pinned{background:var(--mimir-accent)!important;"
+        "color:#09090B!important;border-color:transparent!important;font-weight:600;}\n"
+        ".editor,.preview,.note{background:var(--mimir-surface)!important;"
+        "border:1px solid var(--mimir-border)!important;border-radius:10px;"
+        "padding:16px;display:flex;flex-direction:column;gap:12px;margin:0!important;}\n"
+        ".editor-preview{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));}\n"
+        ".mimir-compact-header{max-width:1120px;margin:12px auto;padding:10px 16px;"
+        "border:1px solid var(--mimir-border);border-radius:10px;background:var(--mimir-surface);"
+        "display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;}\n"
+        ".mimir-compact-title{margin:0;display:inline-flex;align-items:center;gap:8px;"
+        "font-size:1rem;font-weight:600;letter-spacing:-0.015em;color:var(--mimir-text);}\n"
+        ".mimir-compact-meta{font-size:0.75rem;color:var(--mimir-muted);"
+        "display:inline-flex;align-items:center;gap:6px;}\n"
+        ".mimir-hero{position:relative;overflow:hidden;margin:14px auto 18px;max-width:1120px;"
+        "padding:22px;border:1px solid var(--mimir-border);border-radius:14px;"
         "background:linear-gradient(180deg,color-mix(in srgb,var(--mimir-surface) 96%,transparent),var(--mimir-bg));"
         "box-shadow:inset 0 1px 0 rgba(255,255,255,0.06);display:grid;gap:20px;"
         "grid-template-columns:minmax(0,1.25fr) minmax(240px,1fr);align-items:center;"
-        "font-family:system-ui,-apple-system,sans-serif;animation:mimirReveal .45s ease both;}\n"
+        "animation:mimirReveal .45s ease both;}\n"
         f"{spotlight_css}\n"
         ".mimir-hero-copy{position:relative;z-index:1;}\n"
         ".mimir-hero-title{margin:0;font-size:clamp(1.35rem,2.6vw,2rem);letter-spacing:-0.025em;"
@@ -256,14 +342,30 @@ def _build_style_block(pal: PaletteSpec, style_source: StyleSource) -> str:
         "display:flex;align-items:center;justify-content:center;}\n"
         ".mimir-hero-stage canvas{width:100%;height:100%;display:block;}\n"
         "@keyframes mimirReveal{from{opacity:0;transform:translateY(8px);}to{opacity:1;transform:none;}}\n"
-        "@media (max-width:720px){.mimir-hero{grid-template-columns:1fr;margin:12px;padding:18px;}}\n"
+        "@media (max-width:720px){.mimir-hero{grid-template-columns:1fr;padding:18px;}}\n"
         "@media (prefers-reduced-motion:reduce){.mimir-hero{animation:none;}}\n"
         f"</style>\n{_STYLE_END}"
     )
     return css
 
 
-def _build_hero_block(title: str, pal: PaletteSpec, mode: UpgradeMode, safe_spline_url: str | None) -> str:
+def _build_header_or_hero_block(
+    title: str,
+    pal: PaletteSpec,
+    mode: UpgradeMode,
+    layout_mode: LayoutMode,
+    safe_spline_url: str | None,
+) -> str:
+    if layout_mode == "compact_header":
+        return (
+            f"{_HERO_START}\n"
+            '<header class="mimir-compact-header" id="mimir-hero-stage">\n'
+            f'  <h1 class="mimir-compact-title"><span class="mimir-hero-dot"></span><span>{title}</span></h1>\n'
+            f'  <span class="mimir-compact-meta">{html.escape(pal.label, quote=True)}</span>\n'
+            "</header>\n"
+            f"{_HERO_END}"
+        )
+
     if mode == "spline_embed" and safe_spline_url:
         escaped_src = html.escape(safe_spline_url, quote=True)
         stage_html = (
@@ -290,7 +392,7 @@ def _build_hero_block(title: str, pal: PaletteSpec, mode: UpgradeMode, safe_spli
     )
 
 
-def _build_script_block(pal: PaletteSpec, mode: UpgradeMode) -> str:
+def _build_script_block(pal: PaletteSpec, mode: UpgradeMode, layout_mode: LayoutMode) -> str:
     js_lines = [
         "(function(){",
         "var hero=document.getElementById('mimir-hero-stage');",
@@ -301,7 +403,7 @@ def _build_script_block(pal: PaletteSpec, mode: UpgradeMode) -> str:
         "hero.style.setProperty('--my',((e.clientY-r.top)/Math.max(r.height,1)*100).toFixed(1)+'%');"
         "});}",
     ]
-    if mode == "coded_3d_fallback":
+    if layout_mode == "hero_3d" and mode == "coded_3d_fallback":
         js_lines.extend(
             [
                 "var cv=document.getElementById('mimir-3d-canvas');",
@@ -336,10 +438,11 @@ def upgrade_workspace_ui(
     style_source: StyleSource = "auto",
     palette_id: str | None = None,
     spline_url: str | None = None,
+    include_hero_3d: bool = False,
     project_name: str = "Mimir App",
     probe_transport: httpx.BaseTransport | None = None,
 ) -> UiUpgradeReport:
-    """Apply curated dark-mode framing, palette swap, and Spline or coded 3D centerpiece."""
+    """Apply curated dark-mode form/element styling plus compact header or optional 3D hero."""
     index_path = (workspace_dir.resolve() / "index.html")
     if not index_path.is_file() or index_path.is_symlink():
         raise FileNotFoundError("Workspace index.html is required for UI upgrade.")
@@ -367,6 +470,7 @@ def upgrade_workspace_ui(
     elif style_source == "spline":
         fallback_reason = "No Spline URL provided; used coded 3D centerpiece."
 
+    layout_mode: LayoutMode = "hero_3d" if include_hero_3d else "compact_header"
     title = _extract_title(original, project_name)
     updated = _replace_or_insert_block(
         original,
@@ -380,7 +484,7 @@ def upgrade_workspace_ui(
         updated,
         _HERO_START,
         _HERO_END,
-        _build_hero_block(title, palette, mode, accepted_spline_url),
+        _build_header_or_hero_block(title, palette, mode, layout_mode, accepted_spline_url),
         r"<body[^>]*>",
         before=False,
     )
@@ -388,7 +492,7 @@ def upgrade_workspace_ui(
         updated,
         _SCRIPT_START,
         _SCRIPT_END,
-        _build_script_block(palette, mode),
+        _build_script_block(palette, mode, layout_mode),
         r"</body>",
         before=True,
     )
@@ -396,6 +500,8 @@ def upgrade_workspace_ui(
     atomic_write_text(index_path, updated)
     report = UiUpgradeReport(
         mode=mode,
+        layout_mode=layout_mode,
+        include_hero_3d=include_hero_3d,
         palette_id=palette.id,
         palette=palette,
         style_source=style_source,

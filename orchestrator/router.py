@@ -59,9 +59,13 @@ _COMPLEX_KEYWORDS = (
 
 _SAFE_REL_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.[A-Za-z0-9]{1,12}$")
 
+StackType = Literal["auto", "html", "react_vite", "fullstack_react_express", "python_fastapi"]
+_MULTIFILE_STACKS = frozenset({"react_vite", "fullstack_react_express", "python_fastapi"})
+
 
 class RouteDecision(BaseModel):
     complexity: Literal["small", "complex"]
+    stack: StackType = "auto"
     coder_model: str
     router_model: str
     num_ctx: int
@@ -74,6 +78,7 @@ class RouteDecision(BaseModel):
 class ExecutionPlan(BaseModel):
     project_name: str
     complexity: Literal["SIMPLE", "COMPLEX"]
+    stack: StackType = "auto"
     complexity_score: int = Field(ge=0, le=100)
     execution_mode: Literal["single_agent", "worktree_multi_agent_stub"]
     coder_model: str
@@ -82,7 +87,7 @@ class ExecutionPlan(BaseModel):
     phases: list[str]
     target_files: list[str]
     manifest: list[str] = []
-    verification_command: Literal["npm run build", "pytest", "static_check"]
+    verification_command: Literal["npm run build", "pytest", "py_compile", "static_check"]
     openhands_hook: dict[str, Any]
     model_warning: str | None = None
     worktree_branch: str | None = None
@@ -99,8 +104,17 @@ def validate_ollama_url(url: str) -> str:
     return url.strip().rstrip("/")
 
 
-def classify_complexity(research_text: str, complexity_hint: str | None = None) -> Literal["small", "complex"]:
-    """Classify project scope as small or complex using keyword and size heuristics."""
+def classify_complexity(
+    research_text: str,
+    complexity_hint: str | None = None,
+    *,
+    stack: StackType = "auto",
+) -> Literal["small", "complex"]:
+    """Classify project scope as small or complex using explicit stack or heuristics."""
+    if stack in _MULTIFILE_STACKS:
+        return "complex"
+    if stack == "html" and complexity_hint is None:
+        return "small"
     if complexity_hint is not None:
         normalized = complexity_hint.strip().lower()
         if normalized in {"small", "complex"}:
@@ -148,6 +162,7 @@ def select_route(
     research_text: str,
     *,
     complexity_hint: str | None = None,
+    stack: StackType = "auto",
     available_models: list[str] | None = None,
     base_url: str | None = None,
     coder_override: str | None = None,
@@ -155,7 +170,7 @@ def select_route(
     workspace_dir: Path | None = None,
 ) -> RouteDecision:
     """Choose project complexity tier and CPU-safe local Ollama model pair."""
-    complexity = classify_complexity(research_text, complexity_hint=complexity_hint)
+    complexity = classify_complexity(research_text, complexity_hint=complexity_hint, stack=stack)
     resolved_url = validate_ollama_url(base_url or os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL))
     models = list_ollama_models(resolved_url) if available_models is None else list(available_models)
 
@@ -193,6 +208,7 @@ def select_route(
     handoff = build_handoff_commands(workspace_dir) if workspace_dir is not None else []
     return RouteDecision(
         complexity=complexity,
+        stack=stack,
         coder_model=coder_model,
         router_model=router_model,
         num_ctx=num_ctx,
@@ -215,7 +231,17 @@ def _extract_target_files(spec: SpecDocument) -> list[str]:
     return found or ["index.html", "app.js"]
 
 
-def _choose_verification_command(spec: SpecDocument) -> Literal["npm run build", "pytest", "static_check"]:
+def _choose_verification_command(
+    spec: SpecDocument,
+    *,
+    stack: StackType = "auto",
+) -> Literal["npm run build", "pytest", "py_compile", "static_check"]:
+    if stack in {"react_vite", "fullstack_react_express"}:
+        return "npm run build"
+    if stack == "python_fastapi":
+        return "py_compile"
+    if stack == "html":
+        return "static_check"
     text = " ".join([spec.summary, *spec.requirements, *spec.architecture]).lower()
     if any(k in text for k in ("package.json", "vite", "next.js", "nextjs", "npm run build", "react")):
         return "npm run build"
@@ -236,7 +262,9 @@ def build_plan_from_spec(
     hits = sum(1 for kw in _COMPLEX_KEYWORDS if kw in corpus)
     has_split_dirs = ("frontend" in corpus and "backend" in corpus)
     score = 15 + hits * 15 + (20 if len(corpus) >= 6000 else 0) + (10 if len(spec.requirements) >= 5 else 0)
-    is_complex = route.complexity == "complex" or hits >= 2 or has_split_dirs
+    is_complex = route.complexity == "complex" or route.stack in _MULTIFILE_STACKS or hits >= 2 or has_split_dirs
+    if route.stack == "html" and route.complexity != "complex":
+        is_complex = False
     if is_complex:
         score = max(score, 60)
     score = min(100, max(0, score))
@@ -270,10 +298,11 @@ def build_plan_from_spec(
     if is_complex:
         from orchestrator.phased_coder import build_file_manifest
 
-        manifest = build_file_manifest(corpus, spec.title, target_files=target_files)
+        manifest = build_file_manifest(corpus, spec.title, target_files=target_files, stack=route.stack)
     return ExecutionPlan(
         project_name=spec.title,
         complexity=complexity_label,
+        stack=route.stack,
         complexity_score=score,
         execution_mode=mode,
         coder_model=route.coder_model,
@@ -292,7 +321,7 @@ def build_plan_from_spec(
         ],
         target_files=target_files,
         manifest=manifest,
-        verification_command=_choose_verification_command(spec),
+        verification_command=_choose_verification_command(spec, stack=route.stack),
         openhands_hook=openhands_hook,
         model_warning=model_warning,
         worktree_branch=worktree_branch,

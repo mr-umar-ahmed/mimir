@@ -67,6 +67,14 @@ def detect_build_command(workspace_dir: Path) -> tuple[str, list[str] | None]:
     ):
         return "pytest", [sys.executable, "-m", "pytest", "-q"]
 
+    py_files = [
+        p
+        for p in sorted(workspace_dir.rglob("*.py"))
+        if not any(part.lower() in {".git", ".venv", "__pycache__", "node_modules"} for part in p.relative_to(workspace_dir).parts)
+    ]
+    if py_files and ((workspace_dir / "main.py").is_file() or (workspace_dir / "requirements.txt").is_file()):
+        return "python_py_compile", [sys.executable, "-m", "py_compile", *[str(p) for p in py_files[:25]]]
+
     if any(workspace_dir.glob("*.html")):
         return "static_html_check", None
 
@@ -359,11 +367,18 @@ def run_build_check(
     else:
         ok = completed.returncode == 0
         combined = f"{completed.stdout or ''}\n{completed.stderr or ''}".strip()
+        is_local_py = kind == "python_py_compile" and (workspace_dir / "main.py").is_file()
         result = BuildCheckResult(
             passed=ok,
             kind=kind,
             command=cmd,
             exit_code=completed.returncode,
+            backend_hosting="local_only" if is_local_py else None,
+            local_commands=(
+                ["pip install -r requirements.txt", "uvicorn main:app --host 127.0.0.1 --port 8000"]
+                if is_local_py
+                else []
+            ),
             output_tail=combined[-2000:],
             error=None if ok else (combined or f"Build exited with code {completed.returncode}")[-500:],
         )

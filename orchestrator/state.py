@@ -33,6 +33,7 @@ _ALLOWED_UPDATES = frozenset(
         "satisfied",
         "ui_upgraded",
         "ui_prompt_dismissed",
+        "stack",
     }
 )
 
@@ -90,6 +91,7 @@ class RunRecord(BaseModel):
     allow_fallback_writes: bool = False
     execution_mode: str = "single_agent"
     deploy_provider: str = "auto"
+    stack: str = "auto"
     worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
@@ -182,6 +184,7 @@ class RunStore:
                     allow_fallback_writes INTEGER NOT NULL DEFAULT 0,
                     execution_mode TEXT NOT NULL DEFAULT 'single_agent',
                     deploy_provider TEXT NOT NULL DEFAULT 'auto',
+                    stack TEXT NOT NULL DEFAULT 'auto',
                     worktree_path TEXT,
                     deploy_url TEXT,
                     last_error TEXT,
@@ -226,6 +229,7 @@ class RunStore:
                 ("allow_fallback_writes", "INTEGER NOT NULL DEFAULT 0"),
                 ("execution_mode", "TEXT NOT NULL DEFAULT 'single_agent'"),
                 ("deploy_provider", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("stack", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("worktree_path", "TEXT"),
                 ("coding_duration_s", "REAL"),
                 ("coding_started_at", "TEXT"),
@@ -255,6 +259,7 @@ class RunStore:
             allow_fallback_writes=bool(row["allow_fallback_writes"]),
             execution_mode=row["execution_mode"],
             deploy_provider=row["deploy_provider"],
+            stack=row["stack"] or "auto",
             worktree_path=row["worktree_path"],
             deploy_url=row["deploy_url"],
             last_error=row["last_error"],
@@ -282,6 +287,7 @@ class RunStore:
         allow_fallback_writes: bool = False,
         execution_mode: str = "single_agent",
         deploy_provider: str = "auto",
+        stack: str = "auto",
         worktree_path: str | None = None,
         estimated_dev_seconds_min: int | None = None,
         estimated_dev_seconds_max: int | None = None,
@@ -294,10 +300,10 @@ class RunStore:
                 INSERT INTO runs (
                     run_id, project_name, phase, complexity, coder_model, router_model,
                     code_retries, build_retries, security_retries, max_retries,
-                    allow_fallback_writes, execution_mode, deploy_provider, worktree_path,
+                    allow_fallback_writes, execution_mode, deploy_provider, stack, worktree_path,
                     estimated_dev_seconds_min, estimated_dev_seconds_max,
                     iteration_count, satisfied, ui_upgraded, ui_prompt_dismissed, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
                 """,
                 (
                     safe_id,
@@ -310,6 +316,7 @@ class RunStore:
                     int(allow_fallback_writes),
                     execution_mode,
                     deploy_provider,
+                    stack,
                     worktree_path,
                     estimated_dev_seconds_min,
                     estimated_dev_seconds_max,

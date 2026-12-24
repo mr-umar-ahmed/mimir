@@ -186,3 +186,45 @@ def test_complex_pipeline_uses_phased_coder_and_hands_off_to_fullstack_check(tmp
         assert any("Generating 1/2: backend/package.json" in m for m in logs)
     finally:
         store.close()
+
+
+def test_build_file_manifest_supports_explicit_stack_templates() -> None:
+    vite_manifest = build_file_manifest("Notes app", "Notes", stack="react_vite")
+    assert vite_manifest == [
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/main.jsx",
+        "src/index.css",
+        "src/App.jsx",
+        "README.md",
+    ]
+
+    fa_manifest = build_file_manifest("API app", "Notes API", stack="python_fastapi")
+    assert fa_manifest == ["requirements.txt", "main.py", "static/index.html", "README.md"]
+
+    fs_manifest = build_file_manifest("Fullstack", "TaskFlow", stack="fullstack_react_express")
+    assert fs_manifest[0] == "backend/package.json"
+    assert "frontend/src/App.jsx" in fs_manifest
+    assert fs_manifest[-1] == "README.md"
+
+
+def test_detect_and_run_python_fastapi_py_compile_check(tmp_path: Path) -> None:
+    ws = tmp_path / "fastapi_ws"
+    ws.mkdir()
+    (ws / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (ws / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+
+    kind, cmd = detect_build_command(ws)
+    assert kind == "python_py_compile"
+    assert cmd is not None and "py_compile" in cmd
+
+    res = run_build_check(ws, tmp_path / "BUILD_REPORT.json")
+    assert res.passed is True
+    assert res.kind == "python_py_compile"
+    assert res.backend_hosting == "local_only"
+
+    (ws / "main.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    bad_res = run_build_check(ws, tmp_path / "BUILD_REPORT_BAD.json")
+    assert bad_res.passed is False
+    assert bad_res.kind == "python_py_compile"

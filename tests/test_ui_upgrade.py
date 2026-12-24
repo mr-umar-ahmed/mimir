@@ -130,9 +130,11 @@ def test_upgrade_workspace_ui_falls_back_to_coded_3d_when_spline_unset(tmp_path:
     ws_dir.mkdir(parents=True)
     (ws_dir / "index.html").write_text(BASE_HTML, encoding="utf-8")
 
-    report = upgrade_workspace_ui(ws_dir, run_dir, style_source="auto")
+    report = upgrade_workspace_ui(ws_dir, run_dir, style_source="auto", include_hero_3d=True)
 
     assert report.mode == "coded_3d_fallback"
+    assert report.layout_mode == "hero_3d"
+    assert report.include_hero_3d is True
     assert report.palette_id != "ink-cobalt"
     assert report.style_source == "auto"
     assert report.timestamp
@@ -196,6 +198,7 @@ def test_upgrade_workspace_ui_embeds_spline_when_valid_and_reachable(tmp_path: P
         style_source="spline",
         spline_url=spline_url,
         palette_id="slate-cyan",
+        include_hero_3d=True,
         probe_transport=reachable,
     )
 
@@ -393,3 +396,50 @@ def test_manual_proceed_failure_does_not_inflate_build_retries(tmp_path: Path) -
             assert data["phase"] == "NEEDS_HUMAN_REVIEW"
             assert data["build_retries"] == 0
         assert len(deploy_calls) == 0
+
+
+def test_upgrade_ui_styles_form_controls_and_uses_compact_header_for_utility_apps(tmp_path: Path) -> None:
+    notes_html = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Static Notes App</title></head>
+<body>
+  <div class="header">
+    <input type="text" class="search-input" placeholder="Search notes">
+    <div class="filters"><button class="filter-chip active">All</button><button class="filter-chip">Work</button></div>
+  </div>
+  <div class="editor">
+    <input type="text" placeholder="Title">
+    <textarea placeholder="Note body"></textarea>
+    <div class="categories">
+      <label><input type="radio" name="category" value="General"> General</label>
+      <label><input type="radio" name="category" value="Work"> Work</label>
+    </div>
+    <button class="save-button">Save</button>
+    <button class="cancel-button">Cancel</button>
+  </div>
+</body>
+</html>
+"""
+    run_dir = tmp_path / "run-notes"
+    ws_dir = run_dir / "workspace"
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "index.html").write_text(notes_html, encoding="utf-8")
+
+    report = upgrade_workspace_ui(ws_dir, run_dir, style_source="auto", include_hero_3d=False)
+    assert report.layout_mode == "compact_header"
+    assert report.include_hero_3d is False
+
+    html_out = (ws_dir / "index.html").read_text(encoding="utf-8")
+    assert "mimir-compact-header" in html_out
+    assert "<canvas" not in html_out
+    assert "box-sizing:border-box" in html_out
+    assert "overflow-x:hidden" in html_out
+    assert "textarea" in html_out
+    assert "accent-color" in html_out
+    assert ".save-button" in html_out
+    assert ".cancel-button" in html_out
+    assert "flex-wrap:wrap" in html_out
+    assert "innerHTML" not in html_out
+
+    build_res = run_build_check(ws_dir, run_dir / "BUILD_REPORT.json")
+    assert build_res.passed is True
