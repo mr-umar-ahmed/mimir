@@ -120,6 +120,9 @@ export function App() {
                       </h1>
                       <Badge>{formatComplexityLabel(vm.selectedRun.complexity)}</Badge>
                       <EtaBadge run={vm.selectedRun} />
+                      {vm.selectedRun.current_progress && (
+                        <Badge tone="neutral">{vm.selectedRun.current_progress}</Badge>
+                      )}
                       {vm.selectedRun.allow_fallback_writes && (
                         <Badge tone="warn">fallback writes on</Badge>
                       )}
