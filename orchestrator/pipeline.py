@@ -1,0 +1,307 @@
+"""End-to-end Mimir pipeline runner with deterministic build checks and bounded retries."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from pydantic import BaseModel
+
+from adapters.opencode_runner import load_prompt_template
+from orchestrator.gates import Gate
+from orchestrator.state import RunPhase, RunRecord, RunStore, atomic_write_text, resolve_run_dir
+
+HUMAN_OR_TERMINAL_PHASES = frozenset(
+    {
+        RunPhase.SPEC_REVIEW,
+        RunPhase.SECURITY_REVIEW,
+        RunPhase.DEPLOY_REVIEW,
+        RunPhase.DEPLOYED,
+        RunPhase.NEEDS_HUMAN_REVIEW,
+        RunPhase.FAILED,
+        RunPhase.REJECTED,
+    }
+)
+
+
+class BuildCheckResult(BaseModel):
+    passed: bool
+    kind: str
+    command: list[str]
+    exit_code: int | None
+    output_tail: str = ""
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class PipelineDeps:
+    tools_dir: Path
+    opencode_fn: Callable[..., Any]
+    build_fn: Callable[..., BuildCheckResult]
+    security_fn: Callable[..., Any]
+    pr_review_fn: Callable[..., Any]
+    deploy_fn: Callable[..., Any]
+
+
+def detect_build_command(workspace_dir: Path) -> tuple[str, list[str] | None]:
+    """Select an allowlisted shell=False verification command from workspace files."""
+    pkg_json = workspace_dir / "package.json"
+    if pkg_json.exists():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        scripts = data.get("scripts") if isinstance(data, dict) else None
+        if isinstance(scripts, dict) and isinstance(scripts.get("build"), str):
+            npm_exe = shutil.which("npm.cmd") or shutil.which("npm") or "npm"
+            return "npm_build", [npm_exe, "run", "build"]
+
+    if (
+        (workspace_dir / "pytest.ini").exists()
+        or (workspace_dir / "pyproject.toml").exists()
+        or (workspace_dir / "tests").is_dir()
+    ):
+        return "pytest", [sys.executable, "-m", "pytest", "-q"]
+
+    if any(workspace_dir.glob("*.html")):
+        return "static_html_check", None
+
+    return "no_build_step", None
+
+
+def run_build_check(
+    workspace_dir: Path,
+    report_path: Path,
+    *,
+    timeout_s: int = 180,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> BuildCheckResult:
+    """Run deterministic workspace build/test check and persist BUILD_REPORT.json."""
+    kind, cmd = detect_build_command(workspace_dir)
+    if cmd is None:
+        if kind == "static_html_check":
+            html_files = [p for p in workspace_dir.glob("*.html") if p.is_file() and p.stat().st_size > 0]
+            result = BuildCheckResult(
+                passed=bool(html_files),
+                kind=kind,
+                command=[],
+                exit_code=0 if html_files else 1,
+                output_tail=f"Found {len(html_files)} non-empty HTML file(s).",
+                error=None if html_files else "All HTML files are empty.",
+            )
+        else:
+            result = BuildCheckResult(
+                passed=True,
+                kind=kind,
+                command=[],
+                exit_code=0,
+                output_tail="No recognized build marker found; skipped deterministic build command.",
+            )
+        atomic_write_text(report_path, result.model_dump_json(indent=2))
+        return result
+
+    try:
+        completed = runner(
+            cmd,
+            cwd=str(workspace_dir.resolve()),
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except FileNotFoundError:
+        result = BuildCheckResult(
+            passed=False,
+            kind=kind,
+            command=cmd,
+            exit_code=None,
+            error=f"Build executable not found: {cmd[0]}",
+        )
+    except subprocess.TimeoutExpired:
+        result = BuildCheckResult(
+            passed=False,
+            kind=kind,
+            command=cmd,
+            exit_code=None,
+            error=f"Build check timed out after {timeout_s}s.",
+        )
+    else:
+        ok = completed.returncode == 0
+        combined = f"{completed.stdout or ''}\n{completed.stderr or ''}".strip()
+        result = BuildCheckResult(
+            passed=ok,
+            kind=kind,
+            command=cmd,
+            exit_code=completed.returncode,
+            output_tail=combined[-2000:],
+            error=None if ok else (combined or f"Build exited with code {completed.returncode}")[-500:],
+        )
+
+    atomic_write_text(report_path, result.model_dump_json(indent=2))
+    return result
+
+
+def _prepare_workspace(run_dir: Path) -> Path:
+    ws_dir = run_dir / "workspace"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("SPEC.md", "PLAN.json"):
+        src = run_dir / fname
+        dst = ws_dir / fname
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+    return ws_dir
+
+
+def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRecord:
+    """Execute exactly one automated pipeline phase transition."""
+    run_dir = resolve_run_dir(store.runs_root, rec.run_id)
+    ws_dir = _prepare_workspace(run_dir)
+    files = ["SPEC.md"] + (["PLAN.json"] if (ws_dir / "PLAN.json").exists() else [])
+
+    if rec.phase == RunPhase.CODING:
+        extra = f"\nPrevious error to fix:\n{rec.last_error[:1000]}" if rec.last_error else ""
+        prompt = load_prompt_template("coder", project_name=rec.project_name, extra_context=extra)
+        res = deps.opencode_fn(
+            ws_dir,
+            rec.coder_model,
+            prompt,
+            files=files,
+            auto_approve=True,
+            allow_fallback_writes=rec.allow_fallback_writes,
+        )
+        if res.succeeded:
+            return store.transition(
+                rec.run_id,
+                RunPhase.BUILD_CHECK,
+                note=f"Coding succeeded ({len(getattr(res, 'changed_files', []))} file(s) changed).",
+            )
+        retries = store.increment_retry(rec.run_id, "code_retries")
+        err = res.error or "OpenCode execution failed."
+        if retries >= rec.max_retries:
+            return store.transition(
+                rec.run_id,
+                RunPhase.NEEDS_HUMAN_REVIEW,
+                note=f"Coding retries exhausted ({retries}/{rec.max_retries}); needs human review.",
+                updates={"last_error": err},
+            )
+        return store.transition(
+            rec.run_id,
+            RunPhase.CODING,
+            note=f"Coding retry {retries}/{rec.max_retries}.",
+            updates={"last_error": err},
+        )
+
+    if rec.phase == RunPhase.BUILD_CHECK:
+        rep = deps.build_fn(ws_dir, run_dir / "BUILD_REPORT.json")
+        if rep.passed:
+            return store.transition(rec.run_id, RunPhase.SECURITY_SCAN, note=f"Build check passed ({rep.kind}).")
+        retries = store.increment_retry(rec.run_id, "build_retries")
+        err = rep.error or f"Build check failed ({rep.kind})."
+        if retries >= rec.max_retries:
+            return store.transition(
+                rec.run_id,
+                RunPhase.NEEDS_HUMAN_REVIEW,
+                note=f"Build retries exhausted ({retries}/{rec.max_retries}); needs human review.",
+                updates={"last_error": err},
+            )
+        return store.transition(
+            rec.run_id,
+            RunPhase.CODING,
+            note=f"Build failed; returning to CODING ({retries}/{rec.max_retries}).",
+            updates={"last_error": err},
+        )
+
+    if rec.phase == RunPhase.SECURITY_SCAN:
+        report_path = run_dir / "SECURITY_REPORT.json"
+        report = deps.security_fn(ws_dir, report_path, config="auto")
+        if report.passed:
+            return store.transition(rec.run_id, RunPhase.SECURITY_REVIEW, note="Semgrep passed; awaiting SECURITY_REVIEW.")
+        if rec.security_retries >= rec.max_retries:
+            return store.transition(
+                rec.run_id,
+                RunPhase.NEEDS_HUMAN_REVIEW,
+                note=f"Security retries exhausted ({rec.security_retries}/{rec.max_retries}); needs human review.",
+                updates={"last_error": f"{len(report.findings)} Semgrep finding(s) remain."},
+            )
+        return store.transition(
+            rec.run_id,
+            RunPhase.SECURITY_FIX,
+            note=f"Semgrep reported {len(report.findings)} finding(s); entering SECURITY_FIX.",
+        )
+
+    if rec.phase == RunPhase.SECURITY_FIX:
+        report_path = run_dir / "SECURITY_REPORT.json"
+        findings_text = report_path.read_text(encoding="utf-8")[:3000] if report_path.exists() else "[]"
+        prompt = load_prompt_template("security_fixer", project_name=rec.project_name, findings_summary=findings_text)
+        res = deps.opencode_fn(
+            ws_dir,
+            rec.coder_model,
+            prompt,
+            files=files,
+            auto_approve=True,
+            allow_fallback_writes=rec.allow_fallback_writes,
+        )
+        retries = store.increment_retry(rec.run_id, "security_retries")
+        if not res.succeeded and retries >= rec.max_retries:
+            return store.transition(
+                rec.run_id,
+                RunPhase.NEEDS_HUMAN_REVIEW,
+                note=f"Security fixer exhausted retries ({retries}/{rec.max_retries}); needs human review.",
+                updates={"last_error": res.error or "Security fixer failed."},
+            )
+        next_phase = RunPhase.BUILD_CHECK if res.succeeded else RunPhase.SECURITY_SCAN
+        return store.transition(rec.run_id, next_phase, note=f"Security fix pass {retries}/{rec.max_retries} complete.")
+
+    if rec.phase == RunPhase.PR_REVIEW:
+        deps.pr_review_fn(ws_dir, run_dir / "PR_REVIEW.json", tools_dir=deps.tools_dir)
+        return store.transition(rec.run_id, RunPhase.DEPLOY_REVIEW, note="PR-Agent stub complete; awaiting DEPLOY_REVIEW.")
+
+    if rec.phase == RunPhase.DEPLOYING:
+        decisions = store.list_gate_decisions(rec.run_id)
+        approved = any(d["gate"] == Gate.DEPLOY_REVIEW.value and d["approved"] for d in decisions)
+        dep = deps.deploy_fn(ws_dir, run_dir / "DEPLOY.json", deploy_approved=approved)
+        if dep.succeeded and dep.live_url:
+            return store.transition(
+                rec.run_id,
+                RunPhase.DEPLOYED,
+                note=f"Deployed to {dep.live_url}",
+                updates={"deploy_url": dep.live_url},
+            )
+        return store.transition(
+            rec.run_id,
+            RunPhase.FAILED,
+            note="Deployment failed.",
+            updates={"last_error": dep.error or "Vercel deploy failed."},
+        )
+
+    raise ValueError(f"Cannot advance automatically from phase '{rec.phase.value}'.")
+
+
+def run_until_gate(
+    store: RunStore,
+    run_id: str,
+    deps: PipelineDeps,
+    *,
+    max_steps: int = 24,
+) -> RunRecord:
+    """Advance a run automatically until it reaches a human approval gate or terminal state."""
+    rec = store.get_run(run_id)
+    if rec is None:
+        raise KeyError(f"Run not found: {run_id}")
+    for _ in range(max_steps):
+        if rec.phase in HUMAN_OR_TERMINAL_PHASES:
+            return rec
+        rec = step_pipeline(store, rec, deps)
+    return store.transition(
+        run_id,
+        RunPhase.NEEDS_HUMAN_REVIEW,
+        note=f"Pipeline reached safety step limit ({max_steps}); needs human review.",
+    )

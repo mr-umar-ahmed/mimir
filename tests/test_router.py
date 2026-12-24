@@ -2,11 +2,15 @@ from pathlib import Path
 import httpx
 import pytest
 
+from adapters.research import parse_research_to_spec
 from orchestrator.router import (
+    build_plan_from_spec,
     classify_complexity,
     list_ollama_models,
+    prepare_complex_worktree,
     select_route,
     validate_ollama_url,
+    write_plan_file,
 )
 
 
@@ -66,3 +70,43 @@ def test_select_route_respects_explicit_override_and_available_models() -> None:
     assert decision.complexity == "complex"
     assert decision.coder_model == "qwen2.5-coder:7b"
     assert decision.router_model == "llama3.2:1b"
+
+
+def test_build_and_write_plan_json_simple_vs_complex(tmp_path: Path) -> None:
+    simple_spec = parse_research_to_spec(
+        "Static Counter",
+        "Build a simple static HTML counter app using `index.html` and `app.js`.",
+    )
+    simple_route = select_route("simple static html", available_models=["qwen2.5-coder:3b", "llama3.2:1b"])
+    simple_plan = build_plan_from_spec(simple_spec, simple_route)
+    assert simple_plan.complexity == "SIMPLE"
+    assert simple_plan.execution_mode == "single_agent"
+    assert simple_plan.verification_command == "static_check"
+    assert "index.html" in simple_plan.target_files
+    assert simple_plan.openhands_hook["enabled"] is False
+
+    plan_path = write_plan_file(tmp_path, simple_plan)
+    assert plan_path == tmp_path / "PLAN.json"
+    assert plan_path.exists()
+
+    complex_spec = parse_research_to_spec(
+        "SaaS Hub",
+        "Multi-tenant platform with PostgreSQL, Redis, OAuth RBAC, Stripe webhooks, and pytest suite.",
+    )
+    complex_route = select_route(complex_spec.summary, available_models=["qwen2.5-coder:3b", "llama3.2:1b"])
+    complex_plan = build_plan_from_spec(complex_spec, complex_route)
+    assert complex_plan.complexity == "COMPLEX"
+    assert complex_plan.execution_mode == "worktree_multi_agent_stub"
+    assert complex_plan.complexity_score >= 50
+    assert complex_plan.openhands_hook["status"] == "stubbed_no_docker"
+
+
+def test_prepare_complex_worktree_stays_isolated_inside_run_dir(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-cx-1"
+    (run_dir / "workspace").mkdir(parents=True)
+    result = prepare_complex_worktree(run_dir, "run-cx-1")
+    assert result["worktree_branch"] == "mimir/run-cx-1"
+    if result["worktree_path"] is not None:
+        wt_path = Path(result["worktree_path"]).resolve()
+        assert wt_path.is_relative_to(run_dir.resolve())
+        assert wt_path.exists()

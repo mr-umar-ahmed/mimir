@@ -6,6 +6,7 @@ from adapters.pr_agent_runner import PRReviewReport
 from adapters.security_runner import SecurityFinding, SecurityReport
 from adapters.vercel_runner import DeployReport
 from orchestrator.main import create_app
+from orchestrator.pipeline import BuildCheckResult
 
 
 def _make_stub_app(tmp_path: Path, *, api_token: str | None = None, findings: list[SecurityFinding] | None = None, coding_ok: bool = True):
@@ -13,12 +14,19 @@ def _make_stub_app(tmp_path: Path, *, api_token: str | None = None, findings: li
         (workspace_dir / "index.html").write_text("<h1>Hello</h1>", encoding="utf-8")
         return OpenCodeResult(
             succeeded=coding_ok,
+            status="ok" if coding_ok else "NO_WORKSPACE_MUTATION",
             command=["opencode.cmd", "run"],
-            exit_code=0 if coding_ok else 1,
+            exit_code=0 if coding_ok else 0,
             model=model,
+            changed_files=["index.html"] if coding_ok else [],
             events=[],
-            error=None if coding_ok else "simulated failure",
+            error=None if coding_ok else "NO_WORKSPACE_MUTATION",
         )
+
+    def fake_build(workspace_dir: Path, report_path: Path, **kwargs):
+        rep = BuildCheckResult(passed=True, kind="static_html_check", command=[], exit_code=0)
+        report_path.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+        return rep
 
     call_count = {"sec": 0}
 
@@ -63,6 +71,7 @@ def _make_stub_app(tmp_path: Path, *, api_token: str | None = None, findings: li
         tools_dir=tmp_path / "tools",
         api_token=api_token,
         opencode_fn=fake_opencode,
+        build_fn=fake_build,
         security_fn=fake_security,
         pr_review_fn=fake_pr,
         deploy_fn=fake_deploy,
@@ -70,7 +79,7 @@ def _make_stub_app(tmp_path: Path, *, api_token: str | None = None, findings: li
     )
 
 
-def test_full_happy_path_through_all_three_gates(tmp_path: Path) -> None:
+def test_full_happy_path_auto_resumes_through_all_three_gates(tmp_path: Path) -> None:
     app = _make_stub_app(tmp_path)
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
@@ -81,11 +90,16 @@ def test_full_happy_path_through_all_three_gates(tmp_path: Path) -> None:
                 "run_id": "happy-001",
                 "project_name": "Static Notes",
                 "research_input": "Build a static markdown notes app using vanilla JS and localStorage.",
+                "allow_fallback_writes": True,
             },
         )
         assert created.status_code == 201
-        assert created.json()["phase"] == "SPEC_REVIEW"
-        assert any("zed " in c for c in created.json()["handoff_commands"])
+        body = created.json()
+        assert body["phase"] == "SPEC_REVIEW"
+        assert body["allow_fallback_writes"] is True
+        assert body["execution_mode"] == "single_agent"
+        assert "plan" in body["artifacts"]
+        assert any("zed " in c for c in body["handoff_commands"])
 
         # Wrong gate rejected with 409
         bad_gate = client.post(
@@ -97,32 +111,33 @@ def test_full_happy_path_through_all_three_gates(tmp_path: Path) -> None:
         # Cannot advance while waiting on SPEC_REVIEW
         assert client.post("/runs/happy-001/advance").status_code == 409
 
-        # Gate 1: SPEC_REVIEW -> CODING
-        assert client.post("/runs/happy-001/approve", json={"gate": "SPEC_REVIEW", "approved": True}).json()["phase"] == "CODING"
-        # Advance CODING -> SECURITY_SCAN
-        assert client.post("/runs/happy-001/advance").json()["phase"] == "SECURITY_SCAN"
-        # Advance SECURITY_SCAN -> SECURITY_REVIEW
-        assert client.post("/runs/happy-001/advance").json()["phase"] == "SECURITY_REVIEW"
-        # Gate 2: SECURITY_REVIEW -> PR_REVIEW
-        assert client.post("/runs/happy-001/approve", json={"gate": "SECURITY_REVIEW", "approved": True}).json()["phase"] == "PR_REVIEW"
-        # Advance PR_REVIEW -> DEPLOY_REVIEW
-        assert client.post("/runs/happy-001/advance").json()["phase"] == "DEPLOY_REVIEW"
+        # Gate 1: SPEC_REVIEW -> auto-runs CODING -> BUILD_CHECK -> SECURITY_SCAN -> SECURITY_REVIEW
+        after_g1 = client.post("/runs/happy-001/approve", json={"gate": "SPEC_REVIEW", "approved": True})
+        assert after_g1.status_code == 200
+        assert after_g1.json()["phase"] == "SECURITY_REVIEW"
+        assert "build_report" in after_g1.json()["artifacts"]
+        assert "security_report" in after_g1.json()["artifacts"]
+
+        # Gate 2: SECURITY_REVIEW -> auto-runs PR_REVIEW -> DEPLOY_REVIEW
+        after_g2 = client.post("/runs/happy-001/approve", json={"gate": "SECURITY_REVIEW", "approved": True})
+        assert after_g2.status_code == 200
+        assert after_g2.json()["phase"] == "DEPLOY_REVIEW"
+
         # Must NOT deploy while waiting on DEPLOY_REVIEW
         assert client.post("/runs/happy-001/advance").status_code == 409
-        # Gate 3: DEPLOY_REVIEW -> DEPLOYING
-        assert client.post("/runs/happy-001/approve", json={"gate": "DEPLOY_REVIEW", "approved": True}).json()["phase"] == "DEPLOYING"
-        # Advance DEPLOYING -> DEPLOYED
-        final = client.post("/runs/happy-001/advance")
+
+        # Gate 3: DEPLOY_REVIEW -> auto-runs DEPLOYING -> DEPLOYED
+        final = client.post("/runs/happy-001/approve", json={"gate": "DEPLOY_REVIEW", "approved": True})
         assert final.status_code == 200
         assert final.json()["phase"] == "DEPLOYED"
         assert final.json()["deploy_url"] == "https://mimir-test.vercel.app"
 
         logs = client.get("/runs/happy-001/logs")
         assert logs.status_code == 200
-        assert len(logs.json()) >= 5
+        assert len(logs.json()) >= 6
 
 
-def test_security_findings_trigger_fix_retry_then_review(tmp_path: Path) -> None:
+def test_security_findings_trigger_fix_retry_then_review_manual_step(tmp_path: Path) -> None:
     finding = SecurityFinding(
         check_id="js.xss.innerhtml",
         path="index.html",
@@ -136,28 +151,32 @@ def test_security_findings_trigger_fix_retry_then_review(tmp_path: Path) -> None
             "/runs",
             json={"run_id": "sec-001", "project_name": "XSS Check", "research_input": "Small web app."},
         )
-        client.post("/runs/sec-001/approve", json={"gate": "SPEC_REVIEW", "approved": True})
-        client.post("/runs/sec-001/advance")  # CODING -> SECURITY_SCAN
+        client.post(
+            "/runs/sec-001/approve",
+            json={"gate": "SPEC_REVIEW", "approved": True, "auto_resume": False},
+        )
+        assert client.post("/runs/sec-001/advance").json()["phase"] == "BUILD_CHECK"
+        assert client.post("/runs/sec-001/advance").json()["phase"] == "SECURITY_SCAN"
         after_scan = client.post("/runs/sec-001/advance")  # SECURITY_SCAN -> SECURITY_FIX
         assert after_scan.json()["phase"] == "SECURITY_FIX"
-        after_fix = client.post("/runs/sec-001/advance")  # SECURITY_FIX -> SECURITY_SCAN
-        assert after_fix.json()["phase"] == "SECURITY_SCAN"
+        after_fix = client.post("/runs/sec-001/advance")  # SECURITY_FIX -> BUILD_CHECK
+        assert after_fix.json()["phase"] == "BUILD_CHECK"
         assert after_fix.json()["security_retries"] == 1
+        assert client.post("/runs/sec-001/advance").json()["phase"] == "SECURITY_SCAN"
         after_rescan = client.post("/runs/sec-001/advance")  # clean -> SECURITY_REVIEW
         assert after_rescan.json()["phase"] == "SECURITY_REVIEW"
 
 
-def test_coding_failure_stops_at_max_retries(tmp_path: Path) -> None:
+def test_coding_failure_transitions_to_needs_human_review_at_max_retries(tmp_path: Path) -> None:
     app = _make_stub_app(tmp_path, coding_ok=False)
     with TestClient(app) as client:
         client.post(
             "/runs",
-            json={"run_id": "fail-001", "project_name": "Fails", "research_input": "Small app.", "max_retries": 2},
+            json={"run_id": "fail-001", "project_name": "Fails", "research_input": "Small app.", "max_retries": 3},
         )
-        client.post("/runs/fail-001/approve", json={"gate": "SPEC_REVIEW", "approved": True})
-        assert client.post("/runs/fail-001/advance").json()["phase"] == "CODING"  # retry 1
-        failed = client.post("/runs/fail-001/advance")  # retry 2 == max -> FAILED
-        assert failed.json()["phase"] == "FAILED"
+        final = client.post("/runs/fail-001/approve", json={"gate": "SPEC_REVIEW", "approved": True})
+        assert final.json()["phase"] == "NEEDS_HUMAN_REVIEW"
+        assert final.json()["code_retries"] == 3
 
 
 def test_optional_api_token_and_invalid_run_id(tmp_path: Path) -> None:

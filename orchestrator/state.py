@@ -21,14 +21,15 @@ _WIN_RESERVED = frozenset(
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
-_ALLOWED_RETRY_COUNTERS = frozenset({"code_retries", "security_retries"})
-_ALLOWED_UPDATES = frozenset({"deploy_url", "last_error"})
+_ALLOWED_RETRY_COUNTERS = frozenset({"code_retries", "build_retries", "security_retries"})
+_ALLOWED_UPDATES = frozenset({"deploy_url", "last_error", "worktree_path"})
 
 
 class RunPhase(str, Enum):
     CREATED = "CREATED"
     SPEC_REVIEW = "SPEC_REVIEW"
     CODING = "CODING"
+    BUILD_CHECK = "BUILD_CHECK"
     SECURITY_SCAN = "SECURITY_SCAN"
     SECURITY_FIX = "SECURITY_FIX"
     SECURITY_REVIEW = "SECURITY_REVIEW"
@@ -36,6 +37,7 @@ class RunPhase(str, Enum):
     DEPLOY_REVIEW = "DEPLOY_REVIEW"
     DEPLOYING = "DEPLOYING"
     DEPLOYED = "DEPLOYED"
+    NEEDS_HUMAN_REVIEW = "NEEDS_HUMAN_REVIEW"
     FAILED = "FAILED"
     REJECTED = "REJECTED"
 
@@ -43,14 +45,16 @@ class RunPhase(str, Enum):
 ALLOWED_TRANSITIONS: dict[RunPhase, frozenset[RunPhase]] = {
     RunPhase.CREATED: frozenset({RunPhase.SPEC_REVIEW, RunPhase.FAILED}),
     RunPhase.SPEC_REVIEW: frozenset({RunPhase.CODING, RunPhase.REJECTED, RunPhase.FAILED}),
-    RunPhase.CODING: frozenset({RunPhase.CODING, RunPhase.SECURITY_SCAN, RunPhase.FAILED}),
-    RunPhase.SECURITY_SCAN: frozenset({RunPhase.SECURITY_FIX, RunPhase.SECURITY_REVIEW, RunPhase.FAILED}),
-    RunPhase.SECURITY_FIX: frozenset({RunPhase.SECURITY_SCAN, RunPhase.SECURITY_REVIEW, RunPhase.FAILED}),
+    RunPhase.CODING: frozenset({RunPhase.CODING, RunPhase.BUILD_CHECK, RunPhase.SECURITY_SCAN, RunPhase.NEEDS_HUMAN_REVIEW, RunPhase.FAILED}),
+    RunPhase.BUILD_CHECK: frozenset({RunPhase.CODING, RunPhase.SECURITY_SCAN, RunPhase.NEEDS_HUMAN_REVIEW, RunPhase.FAILED}),
+    RunPhase.SECURITY_SCAN: frozenset({RunPhase.SECURITY_FIX, RunPhase.SECURITY_REVIEW, RunPhase.NEEDS_HUMAN_REVIEW, RunPhase.FAILED}),
+    RunPhase.SECURITY_FIX: frozenset({RunPhase.BUILD_CHECK, RunPhase.SECURITY_SCAN, RunPhase.SECURITY_REVIEW, RunPhase.NEEDS_HUMAN_REVIEW, RunPhase.FAILED}),
     RunPhase.SECURITY_REVIEW: frozenset({RunPhase.PR_REVIEW, RunPhase.REJECTED, RunPhase.FAILED}),
     RunPhase.PR_REVIEW: frozenset({RunPhase.DEPLOY_REVIEW, RunPhase.FAILED}),
     RunPhase.DEPLOY_REVIEW: frozenset({RunPhase.DEPLOYING, RunPhase.REJECTED, RunPhase.FAILED}),
-    RunPhase.DEPLOYING: frozenset({RunPhase.DEPLOYED, RunPhase.FAILED}),
+    RunPhase.DEPLOYING: frozenset({RunPhase.DEPLOYED, RunPhase.NEEDS_HUMAN_REVIEW, RunPhase.FAILED}),
     RunPhase.DEPLOYED: frozenset(),
+    RunPhase.NEEDS_HUMAN_REVIEW: frozenset(),
     RunPhase.FAILED: frozenset(),
     RunPhase.REJECTED: frozenset(),
 }
@@ -68,8 +72,12 @@ class RunRecord(BaseModel):
     coder_model: str
     router_model: str
     code_retries: int = 0
+    build_retries: int = 0
     security_retries: int = 0
-    max_retries: int = 2
+    max_retries: int = 3
+    allow_fallback_writes: bool = False
+    execution_mode: str = "single_agent"
+    worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
     created_at: str
@@ -147,8 +155,12 @@ class RunStore:
                     coder_model TEXT NOT NULL,
                     router_model TEXT NOT NULL,
                     code_retries INTEGER NOT NULL DEFAULT 0,
+                    build_retries INTEGER NOT NULL DEFAULT 0,
                     security_retries INTEGER NOT NULL DEFAULT 0,
-                    max_retries INTEGER NOT NULL DEFAULT 2,
+                    max_retries INTEGER NOT NULL DEFAULT 3,
+                    allow_fallback_writes INTEGER NOT NULL DEFAULT 0,
+                    execution_mode TEXT NOT NULL DEFAULT 'single_agent',
+                    worktree_path TEXT,
                     deploy_url TEXT,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
@@ -176,6 +188,17 @@ class RunStore:
                 );
                 """
             )
+            existing_cols = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("build_retries", "INTEGER NOT NULL DEFAULT 0"),
+                ("allow_fallback_writes", "INTEGER NOT NULL DEFAULT 0"),
+                ("execution_mode", "TEXT NOT NULL DEFAULT 'single_agent'"),
+                ("worktree_path", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_ddl}")
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> RunRecord:
@@ -187,8 +210,12 @@ class RunStore:
             coder_model=row["coder_model"],
             router_model=row["router_model"],
             code_retries=row["code_retries"],
+            build_retries=row["build_retries"],
             security_retries=row["security_retries"],
             max_retries=row["max_retries"],
+            allow_fallback_writes=bool(row["allow_fallback_writes"]),
+            execution_mode=row["execution_mode"],
+            worktree_path=row["worktree_path"],
             deploy_url=row["deploy_url"],
             last_error=row["last_error"],
             created_at=row["created_at"],
@@ -203,7 +230,10 @@ class RunStore:
         complexity: str,
         coder_model: str,
         router_model: str,
-        max_retries: int = 2,
+        max_retries: int = 3,
+        allow_fallback_writes: bool = False,
+        execution_mode: str = "single_agent",
+        worktree_path: str | None = None,
     ) -> RunRecord:
         safe_id = validate_run_id(run_id)
         now = _utc_now()
@@ -212,10 +242,24 @@ class RunStore:
                 """
                 INSERT INTO runs (
                     run_id, project_name, phase, complexity, coder_model, router_model,
-                    code_retries, security_retries, max_retries, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                    code_retries, build_retries, security_retries, max_retries,
+                    allow_fallback_writes, execution_mode, worktree_path, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)
                 """,
-                (safe_id, project_name, RunPhase.CREATED.value, complexity, coder_model, router_model, max_retries, now, now),
+                (
+                    safe_id,
+                    project_name,
+                    RunPhase.CREATED.value,
+                    complexity,
+                    coder_model,
+                    router_model,
+                    max_retries,
+                    int(allow_fallback_writes),
+                    execution_mode,
+                    worktree_path,
+                    now,
+                    now,
+                ),
             )
             self._conn.execute(
                 "INSERT INTO run_logs (run_id, timestamp, level, phase, message, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
