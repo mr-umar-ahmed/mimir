@@ -21,6 +21,7 @@ from adapters.research import parse_research_to_spec, render_spec_markdown
 from adapters.security_runner import resolve_semgrep_executable, run_semgrep
 from adapters.vercel_runner import deploy_to_vercel, resolve_vercel_executable
 from orchestrator.gates import Gate, build_handoff_commands, next_phase_after_gate
+from orchestrator.phased_coder import run_phased_codegen
 from orchestrator.pipeline import PipelineDeps, run_build_check, run_until_gate, step_pipeline
 from orchestrator.router import (
     build_plan_from_spec,
@@ -53,6 +54,7 @@ _ARTIFACT_FILES: dict[str, str] = {
     "security_report": "SECURITY_REPORT.json",
     "pr_review": "PR_REVIEW.json",
     "deploy": "DEPLOY.json",
+    "phased_progress": "PHASED_PROGRESS.json",
 }
 _MAX_ARTIFACT_READ_BYTES = 512 * 1024
 
@@ -100,6 +102,7 @@ class RunResponse(BaseModel):
     model_warning: str | None = None
     backend_hosting: str | None = None
     local_commands: list[str] = []
+    current_progress: str | None = None
     artifacts: dict[str, str] = {}
     handoff_commands: list[str] = []
 
@@ -116,6 +119,7 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
             ("security_report", "SECURITY_REPORT.json"),
             ("pr_review", "PR_REVIEW.json"),
             ("deploy", "DEPLOY.json"),
+            ("phased_progress", "PHASED_PROGRESS.json"),
         )
         if (run_dir / fname).exists()
     }
@@ -142,6 +146,13 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         local_commands = ["cd backend && npm install && npm start"]
         if (workspace_dir / "frontend" / "package.json").is_file():
             local_commands.append("cd frontend && npm install && npm run dev")
+    current_progress: str | None = None
+    progress_file = run_dir / "PHASED_PROGRESS.json"
+    if progress_file.exists():
+        try:
+            current_progress = json.loads(progress_file.read_text(encoding="utf-8")).get("current_status")
+        except (OSError, ValueError):
+            current_progress = None
     return RunResponse(
         run_id=rec.run_id,
         project_name=rec.project_name,
@@ -168,6 +179,7 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         model_warning=model_warning,
         backend_hosting=backend_hosting,
         local_commands=local_commands,
+        current_progress=current_progress,
         artifacts=artifacts,
         handoff_commands=build_handoff_commands(workspace_dir),
     )
@@ -187,6 +199,7 @@ def create_app(
     netlify_deploy_fn: Callable[..., Any] | None = None,
     netlify_available_fn: Callable[[], bool] | None = None,
     worktree_fn: Callable[..., dict[str, str | None]] | None = None,
+    phased_fn: Callable[..., Any] | None = None,
     helper_chat_fn: Callable[..., str] | None = None,
     model_list_fn: Callable[[], list[str]] | None = None,
 ) -> FastAPI:
@@ -204,6 +217,7 @@ def create_app(
         deploy_fn=deploy_fn or deploy_to_vercel,
         netlify_deploy_fn=netlify_deploy_fn or deploy_to_netlify,
         netlify_available_fn=netlify_available_fn or is_netlify_available,
+        phased_fn=phased_fn or run_phased_codegen,
     )
     prepare_worktree_impl = worktree_fn or prepare_complex_worktree
     list_models_impl = model_list_fn or list_ollama_models

@@ -29,7 +29,8 @@ export type ArtifactKey =
   | "build_report"
   | "security_report"
   | "pr_review"
-  | "deploy";
+  | "deploy"
+  | "phased_progress";
 
 export interface HealthStatus {
   status: string;
@@ -69,6 +70,7 @@ export interface RunSummary {
   model_warning?: string | null;
   backend_hosting?: string | null;
   local_commands?: string[];
+  current_progress?: string | null;
   artifacts: Partial<Record<ArtifactKey, string>>;
   handoff_commands: string[];
 }

@@ -4,23 +4,41 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
 
-from pydantic import BaseModel
-
-from adapters.netlify_runner import deploy_to_netlify, is_netlify_available
 from adapters.opencode_runner import load_prompt_template
 from adapters.vercel_runner import DeployReport
+from orchestrator.build_checks import (
+    BuildCheckResult,
+    _has_generated_app_files,
+    _validate_static_html,
+    detect_build_command,
+    run_build_check,
+    run_node_syntax_check,
+)
+from orchestrator.deploy_router import deploy_with_provider, resolve_deploy_target
 from orchestrator.gates import Gate
 from orchestrator.state import RunPhase, RunRecord, RunStore, atomic_write_text, resolve_run_dir
+
+__all__ = [
+    "BuildCheckResult",
+    "HUMAN_OR_TERMINAL_PHASES",
+    "PipelineDeps",
+    "_has_generated_app_files",
+    "_validate_static_html",
+    "deploy_with_provider",
+    "detect_build_command",
+    "resolve_deploy_target",
+    "run_build_check",
+    "run_build_security_deploy",
+    "run_node_syntax_check",
+    "run_until_gate",
+    "step_pipeline",
+]
 
 HUMAN_OR_TERMINAL_PHASES = frozenset(
     {
@@ -35,19 +53,6 @@ HUMAN_OR_TERMINAL_PHASES = frozenset(
 )
 
 
-class BuildCheckResult(BaseModel):
-    passed: bool
-    kind: str
-    command: list[str]
-    exit_code: int | None
-    publish_dir: str | None = None
-    backend_hosting: str | None = None
-    local_commands: list[str] = []
-    warning: str | None = None
-    output_tail: str = ""
-    error: str | None = None
-
-
 @dataclass(frozen=True)
 class PipelineDeps:
     tools_dir: Path
@@ -58,369 +63,7 @@ class PipelineDeps:
     deploy_fn: Callable[..., Any]
     netlify_deploy_fn: Callable[..., Any] | None = None
     netlify_available_fn: Callable[[], bool] | None = None
-
-
-def _has_generated_app_files(workspace_dir: Path) -> bool:
-    ignored = {"spec.md", "plan.json"}
-    skip_dirs = {".git", ".netlify", "node_modules", "__pycache__"}
-    if not workspace_dir.exists():
-        return False
-    for child in workspace_dir.rglob("*"):
-        if any(part.lower() in skip_dirs for part in child.relative_to(workspace_dir).parts):
-            continue
-        if child.is_file() and child.name.lower() not in ignored:
-            return True
-    return False
-
-
-def resolve_deploy_target(workspace_dir: Path) -> tuple[Path, str, str | None, list[str], str | None]:
-    """Return (publish_path, publish_rel, backend_hosting, local_commands, warning)."""
-    ws_root = workspace_dir.resolve()
-    has_backend = (ws_root / "backend" / "package.json").is_file()
-    has_frontend = (ws_root / "frontend" / "package.json").is_file()
-    fe_dist = (ws_root / "frontend" / "dist").resolve()
-    root_dist = (ws_root / "dist").resolve()
-
-    if fe_dist.is_relative_to(ws_root) and (fe_dist / "index.html").is_file():
-        publish_path, publish_rel = fe_dist, "frontend/dist"
-    elif root_dist.is_relative_to(ws_root) and (root_dist / "index.html").is_file():
-        publish_path, publish_rel = root_dist, "dist"
-    else:
-        publish_path, publish_rel = ws_root, "."
-
-    local_cmds: list[str] = []
-    backend_hosting: str | None = None
-    warning: str | None = None
-    if has_backend:
-        backend_hosting = "local_only"
-        local_cmds.append("cd backend && npm install && npm start")
-        if has_frontend:
-            local_cmds.append("cd frontend && npm install && npm run dev")
-        warning = (
-            "Full-stack backend/ detected: static hosting (Netlify/Vercel) serves frontend only. "
-            "Run backend/ locally using the listed commands."
-        )
-    return publish_path, publish_rel, backend_hosting, local_cmds, warning
-
-
-def detect_build_command(workspace_dir: Path) -> tuple[str, list[str] | None]:
-    """Select an allowlisted shell=False verification command from workspace files."""
-    if (workspace_dir / "frontend" / "package.json").is_file() or (
-        workspace_dir / "backend" / "package.json"
-    ).is_file():
-        return "fullstack_check", None
-
-    pkg_json = workspace_dir / "package.json"
-    if pkg_json.exists():
-        try:
-            data = json.loads(pkg_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        scripts = data.get("scripts") if isinstance(data, dict) else None
-        if isinstance(scripts, dict) and isinstance(scripts.get("build"), str):
-            npm_exe = shutil.which("npm.cmd") or shutil.which("npm") or "npm"
-            return "npm_build", [npm_exe, "run", "build"]
-
-    if (
-        (workspace_dir / "pytest.ini").exists()
-        or (workspace_dir / "pyproject.toml").exists()
-        or (workspace_dir / "tests").is_dir()
-    ):
-        return "pytest", [sys.executable, "-m", "pytest", "-q"]
-
-    if any(workspace_dir.glob("*.html")):
-        return "static_html_check", None
-
-    return "no_build_step", None
-
-
-class _StaticAssetParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.local_refs: list[str] = []
-        self._in_body = False
-        self._in_script = False
-        self.has_body_text = False
-        self.has_inline_script = False
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
-        lower = tag.lower()
-        if lower == "body":
-            self._in_body = True
-        elif lower == "script":
-            src = attr_map.get("src", "")
-            if src:
-                self.local_refs.append(src)
-            else:
-                self._in_script = True
-        elif lower == "link":
-            rel = attr_map.get("rel", "").lower()
-            href = attr_map.get("href", "")
-            if href and any(r in rel.split() for r in ("stylesheet", "icon", "modulepreload", "preload")):
-                self.local_refs.append(href)
-
-    def handle_endtag(self, tag: str) -> None:
-        lower = tag.lower()
-        if lower == "body":
-            self._in_body = False
-        elif lower == "script":
-            self._in_script = False
-
-    def handle_data(self, data: str) -> None:
-        if self._in_script and data.strip():
-            self.has_inline_script = True
-        elif self._in_body and data.strip():
-            self.has_body_text = True
-
-
-def _validate_static_html(workspace_dir: Path) -> BuildCheckResult:
-    ws_root = workspace_dir.resolve()
-    html_files = [p for p in workspace_dir.glob("*.html") if p.is_file() and p.stat().st_size > 0]
-    if not html_files:
-        return BuildCheckResult(
-            passed=False,
-            kind="static_html_check",
-            command=[],
-            exit_code=1,
-            error="All HTML files are empty.",
-        )
-    problems: list[str] = []
-    for html_path in html_files:
-        parser = _StaticAssetParser()
-        parser.feed(html_path.read_text(encoding="utf-8", errors="replace"))
-        for ref in parser.local_refs:
-            parts = urlsplit(ref)
-            if parts.scheme or parts.netloc or ref.startswith("//"):
-                continue
-            rel = parts.path
-            if not rel:
-                continue
-            if rel.startswith("/"):
-                candidate = (ws_root / rel.lstrip("/")).resolve()
-            else:
-                candidate = (html_path.parent / rel).resolve()
-            if not candidate.is_relative_to(ws_root):
-                problems.append(f"{html_path.name}: local asset escapes workspace: {ref}")
-            elif not candidate.exists() or not candidate.is_file() or candidate.stat().st_size == 0:
-                problems.append(f"{html_path.name}: missing or empty local asset: {ref}")
-        if not parser.has_body_text and not parser.has_inline_script and not parser.local_refs:
-            problems.append(f"{html_path.name}: body has no visible content or script")
-    if problems:
-        return BuildCheckResult(
-            passed=False,
-            kind="static_html_check",
-            command=[],
-            exit_code=1,
-            output_tail="\n".join(problems),
-            error="; ".join(problems)[:500],
-        )
-    return BuildCheckResult(
-        passed=True,
-        kind="static_html_check",
-        command=[],
-        exit_code=0,
-        output_tail=f"Validated {len(html_files)} HTML file(s) and local asset references.",
-    )
-
-
-def _run_fullstack_check(
-    workspace_dir: Path,
-    *,
-    timeout_s: int,
-    runner: Callable[..., subprocess.CompletedProcess[str]],
-) -> BuildCheckResult:
-    ws_root = workspace_dir.resolve()
-    notes: list[str] = []
-    errors: list[str] = []
-    ran_cmds: list[str] = []
-    backend_dir = ws_root / "backend"
-    frontend_dir = ws_root / "frontend"
-    backend_hosting: str | None = None
-    local_cmds: list[str] = []
-    warning: str | None = None
-
-    if (backend_dir / "package.json").is_file():
-        backend_hosting = "local_only"
-        local_cmds.append("cd backend && npm install && npm start")
-        try:
-            be_pkg = json.loads((backend_dir / "package.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            errors.append(f"Invalid backend/package.json: {exc}")
-            be_pkg = {}
-        if isinstance(be_pkg, dict):
-            main_entry = be_pkg.get("main")
-            if isinstance(main_entry, str) and main_entry.strip():
-                entry_path = (backend_dir / main_entry.strip()).resolve()
-                if not entry_path.is_relative_to(backend_dir.resolve()) or not entry_path.is_file():
-                    errors.append(f"backend entry missing or escapes backend/: {main_entry}")
-            node_exe = shutil.which("node.exe") or shutil.which("node") or "node"
-            js_files = [
-                p
-                for p in sorted(backend_dir.rglob("*.js"))
-                if "node_modules" not in p.parts and p.resolve().is_relative_to(backend_dir.resolve())
-            ][:20]
-            for js_file in js_files:
-                cmd = [node_exe, "--check", str(js_file)]
-                ran_cmds.extend(cmd)
-                try:
-                    cp = runner(
-                        cmd,
-                        cwd=str(backend_dir.resolve()),
-                        shell=False,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=30,
-                        check=False,
-                    )
-                except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-                    errors.append(f"backend syntax check failed for {js_file.name}: {exc}")
-                else:
-                    if cp.returncode != 0:
-                        errors.append(f"Syntax error in backend/{js_file.relative_to(backend_dir).as_posix()}")
-            notes.append(f"Checked backend manifest and {len(js_files)} JS file(s).")
-
-    publish_dir: str | None = None
-    if (frontend_dir / "package.json").is_file():
-        local_cmds.append("cd frontend && npm install && npm run dev")
-        try:
-            fe_pkg = json.loads((frontend_dir / "package.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            errors.append(f"Invalid frontend/package.json: {exc}")
-            fe_pkg = {}
-        scripts = fe_pkg.get("scripts") if isinstance(fe_pkg, dict) else None
-        if not isinstance(scripts, dict) or not isinstance(scripts.get("build"), str):
-            errors.append("frontend/package.json is missing scripts.build.")
-        else:
-            npm_exe = shutil.which("npm.cmd") or shutil.which("npm") or "npm"
-            steps: list[list[str]] = []
-            if not (frontend_dir / "node_modules").is_dir():
-                steps.append([npm_exe, "install", "--no-audit", "--no-fund"])
-            steps.append([npm_exe, "run", "build"])
-            for step_cmd in steps:
-                ran_cmds = step_cmd
-                try:
-                    cp = runner(
-                        step_cmd,
-                        cwd=str(frontend_dir.resolve()),
-                        shell=False,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout_s,
-                        check=False,
-                    )
-                except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-                    errors.append(f"frontend command failed ({' '.join(step_cmd)}): {exc}")
-                    break
-                if cp.returncode != 0:
-                    err_tail = (cp.stderr or cp.stdout or f"exit {cp.returncode}")[-300:]
-                    errors.append(f"frontend {' '.join(step_cmd[1:])} failed: {err_tail}")
-                    break
-            if not errors:
-                dist_index = frontend_dir / "dist" / "index.html"
-                if dist_index.is_file() and dist_index.stat().st_size > 0:
-                    publish_dir = "frontend/dist"
-                    notes.append("Verified frontend/dist/index.html.")
-                else:
-                    errors.append("frontend build finished but frontend/dist/index.html is missing.")
-
-    if backend_hosting == "local_only":
-        warning = (
-            "Full-stack backend/ detected: static hosting serves frontend/dist only. "
-            "Run backend/ locally with the listed commands."
-        )
-
-    passed = len(errors) == 0
-    return BuildCheckResult(
-        passed=passed,
-        kind="fullstack_check",
-        command=ran_cmds,
-        exit_code=0 if passed else 1,
-        publish_dir=publish_dir,
-        backend_hosting=backend_hosting,
-        local_commands=local_cmds,
-        warning=warning,
-        output_tail="\n".join(notes + errors)[-2000:],
-        error=None if passed else "; ".join(errors)[:500],
-    )
-
-
-def run_build_check(
-    workspace_dir: Path,
-    report_path: Path,
-    *,
-    timeout_s: int = 180,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> BuildCheckResult:
-    """Run deterministic workspace build/test check and persist BUILD_REPORT.json."""
-    kind, cmd = detect_build_command(workspace_dir)
-    if cmd is None:
-        if kind == "fullstack_check":
-            result = _run_fullstack_check(workspace_dir, timeout_s=timeout_s, runner=runner)
-        elif kind == "static_html_check":
-            result = _validate_static_html(workspace_dir)
-        else:
-            result = BuildCheckResult(
-                passed=False,
-                kind="no_build_step",
-                command=[],
-                exit_code=1,
-                output_tail="NO_BUILD_TARGET: No recognized build target found in workspace.",
-                error=(
-                    "NO_BUILD_TARGET: No recognized root or subdirectory build target "
-                    "(index.html, package.json, frontend/package.json, backend/package.json, "
-                    "pytest.ini, or pyproject.toml) found in workspace."
-                ),
-            )
-        atomic_write_text(report_path, result.model_dump_json(indent=2))
-        return result
-
-    try:
-        completed = runner(
-            cmd,
-            cwd=str(workspace_dir.resolve()),
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
-    except FileNotFoundError:
-        result = BuildCheckResult(
-            passed=False,
-            kind=kind,
-            command=cmd,
-            exit_code=None,
-            error=f"Build executable not found: {cmd[0]}",
-        )
-    except subprocess.TimeoutExpired:
-        result = BuildCheckResult(
-            passed=False,
-            kind=kind,
-            command=cmd,
-            exit_code=None,
-            error=f"Build check timed out after {timeout_s}s.",
-        )
-    else:
-        ok = completed.returncode == 0
-        combined = f"{completed.stdout or ''}\n{completed.stderr or ''}".strip()
-        result = BuildCheckResult(
-            passed=ok,
-            kind=kind,
-            command=cmd,
-            exit_code=completed.returncode,
-            output_tail=combined[-2000:],
-            error=None if ok else (combined or f"Build exited with code {completed.returncode}")[-500:],
-        )
-
-    atomic_write_text(report_path, result.model_dump_json(indent=2))
-    return result
+    phased_fn: Callable[..., Any] | None = None
 
 
 def _prepare_workspace(run_dir: Path) -> Path:
@@ -434,87 +77,70 @@ def _prepare_workspace(run_dir: Path) -> Path:
     return ws_dir
 
 
-def _attempt_entry(provider: str, rep: DeployReport, *, skipped: bool = False) -> dict[str, Any]:
-    return {
-        "provider": provider,
-        "succeeded": rep.succeeded,
-        "exit_code": rep.exit_code,
-        "live_url": rep.live_url,
-        "error": rep.error,
-        "skipped": skipped,
-    }
+def _run_coding_phase(store: RunStore, rec: RunRecord, run_dir: Path, ws_dir: Path, files: list[str], deps: PipelineDeps) -> RunRecord:
+    started_at = rec.coding_started_at or datetime.now(timezone.utc).isoformat()
+    store.update_fields(rec.run_id, coding_started_at=started_at)
+    t0 = time.perf_counter()
 
+    if rec.complexity == "complex" and deps.phased_fn is not None:
+        spec_text = (run_dir / "SPEC.md").read_text(encoding="utf-8", errors="replace") if (run_dir / "SPEC.md").exists() else ""
+        manifest: list[str] | None = None
+        plan_file = run_dir / "PLAN.json"
+        if plan_file.exists():
+            try:
+                plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
+                if isinstance(plan_data.get("manifest"), list) and plan_data["manifest"]:
+                    manifest = [str(item) for item in plan_data["manifest"]]
+            except (OSError, ValueError):
+                manifest = None
 
-def deploy_with_provider(
-    ws_dir: Path,
-    report_path: Path,
-    *,
-    deploy_provider: str,
-    deploy_approved: bool,
-    deps: PipelineDeps,
-) -> DeployReport:
-    """Route deployment across Vercel and Netlify with publish_dir selection and backend guard."""
-    provider = deploy_provider if deploy_provider in {"auto", "vercel", "netlify"} else "auto"
-    publish_path, publish_rel, backend_hosting, local_cmds, warning = resolve_deploy_target(ws_dir)
-    meta_kwargs: dict[str, Any] = {
-        "publish_dir": publish_path,
-        "backend_hosting": backend_hosting,
-        "local_commands": local_cmds,
-        "warning": warning,
-    }
-    common_update = {
-        "publish_dir": publish_rel if publish_rel != "." else str(publish_path),
-        "backend_hosting": backend_hosting,
-        "local_commands": local_cmds,
-        "warning": warning,
-    }
+        def _on_progress(msg: str) -> None:
+            store.add_log(rec.run_id, "INFO", RunPhase.CODING, msg)
 
-    netlify_fn = deps.netlify_deploy_fn or deploy_to_netlify
-    netlify_ready = deps.netlify_available_fn or is_netlify_available
-    attempts: list[dict[str, Any]] = []
-
-    def _call_deploy(fn: Callable[..., Any]) -> DeployReport:
-        try:
-            return fn(ws_dir, report_path, deploy_approved=deploy_approved, **meta_kwargs)
-        except TypeError:
-            # Backward compatibility for minimal injected test stubs.
-            return fn(ws_dir, report_path, deploy_approved=deploy_approved)
-
-    if provider == "netlify":
-        rep = _call_deploy(netlify_fn)
-        attempts.append(_attempt_entry("netlify", rep))
-        merged = rep.model_copy(update={"provider": "netlify", "attempts": attempts, **common_update})
-        atomic_write_text(report_path, merged.model_dump_json(indent=2))
-        return merged
-
-    vercel_rep = _call_deploy(deps.deploy_fn)
-    attempts.append(_attempt_entry("vercel", vercel_rep))
-    if vercel_rep.succeeded and vercel_rep.live_url:
-        merged = vercel_rep.model_copy(update={"provider": "vercel", "attempts": attempts, **common_update})
-        atomic_write_text(report_path, merged.model_dump_json(indent=2))
-        return merged
-
-    if provider == "auto":
-        if netlify_ready():
-            nl_rep = _call_deploy(netlify_fn)
-            attempts.append(_attempt_entry("netlify", nl_rep))
-            merged = nl_rep.model_copy(update={"provider": "netlify", "attempts": attempts, **common_update})
-            atomic_write_text(report_path, merged.model_dump_json(indent=2))
-            return merged
-        attempts.append(
-            {
-                "provider": "netlify",
-                "succeeded": False,
-                "exit_code": None,
-                "live_url": None,
-                "error": "Netlify CLI not installed locally; fallback skipped.",
-                "skipped": True,
-            }
+        res = deps.phased_fn(
+            ws_dir,
+            run_dir,
+            project_name=rec.project_name,
+            spec_text=spec_text,
+            coder_model=rec.coder_model,
+            manifest=manifest,
+            progress_cb=_on_progress,
+        )
+    else:
+        extra = f"\nPrevious error to fix:\n{rec.last_error[:1000]}" if rec.last_error else ""
+        prompt = load_prompt_template("coder", project_name=rec.project_name, extra_context=extra)
+        res = deps.opencode_fn(
+            ws_dir,
+            rec.coder_model,
+            prompt,
+            files=files,
+            auto_approve=True,
+            allow_fallback_writes=rec.allow_fallback_writes,
         )
 
-    merged = vercel_rep.model_copy(update={"provider": "vercel", "attempts": attempts, **common_update})
-    atomic_write_text(report_path, merged.model_dump_json(indent=2))
-    return merged
+    total_duration = round((rec.coding_duration_s or 0.0) + (time.perf_counter() - t0), 2)
+    if res.succeeded:
+        return store.transition(
+            rec.run_id,
+            RunPhase.BUILD_CHECK,
+            note=f"Coding succeeded ({len(getattr(res, 'changed_files', []))} file(s) changed, {total_duration:.1f}s).",
+            updates={"last_error": None, "coding_duration_s": total_duration},
+        )
+    retries = store.increment_retry(rec.run_id, "code_retries")
+    err = res.error or "OpenCode execution failed."
+    if retries >= rec.max_retries:
+        return store.transition(
+            rec.run_id,
+            RunPhase.NEEDS_HUMAN_REVIEW,
+            note=f"Coding retries exhausted ({retries}/{rec.max_retries}); needs human review.",
+            updates={"last_error": err, "coding_duration_s": total_duration},
+        )
+    return store.transition(
+        rec.run_id,
+        RunPhase.CODING,
+        note=f"Coding retry {retries}/{rec.max_retries}.",
+        updates={"last_error": err, "coding_duration_s": total_duration},
+    )
 
 
 def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRecord:
@@ -524,42 +150,7 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
     files = ["SPEC.md"] + (["PLAN.json"] if (ws_dir / "PLAN.json").exists() else [])
 
     if rec.phase == RunPhase.CODING:
-        started_at = rec.coding_started_at or datetime.now(timezone.utc).isoformat()
-        store.update_fields(rec.run_id, coding_started_at=started_at)
-        extra = f"\nPrevious error to fix:\n{rec.last_error[:1000]}" if rec.last_error else ""
-        prompt = load_prompt_template("coder", project_name=rec.project_name, extra_context=extra)
-        t0 = time.perf_counter()
-        res = deps.opencode_fn(
-            ws_dir,
-            rec.coder_model,
-            prompt,
-            files=files,
-            auto_approve=True,
-            allow_fallback_writes=rec.allow_fallback_writes,
-        )
-        total_duration = round((rec.coding_duration_s or 0.0) + (time.perf_counter() - t0), 2)
-        if res.succeeded:
-            return store.transition(
-                rec.run_id,
-                RunPhase.BUILD_CHECK,
-                note=f"Coding succeeded ({len(getattr(res, 'changed_files', []))} file(s) changed, {total_duration:.1f}s).",
-                updates={"last_error": None, "coding_duration_s": total_duration},
-            )
-        retries = store.increment_retry(rec.run_id, "code_retries")
-        err = res.error or "OpenCode execution failed."
-        if retries >= rec.max_retries:
-            return store.transition(
-                rec.run_id,
-                RunPhase.NEEDS_HUMAN_REVIEW,
-                note=f"Coding retries exhausted ({retries}/{rec.max_retries}); needs human review.",
-                updates={"last_error": err, "coding_duration_s": total_duration},
-            )
-        return store.transition(
-            rec.run_id,
-            RunPhase.CODING,
-            note=f"Coding retry {retries}/{rec.max_retries}.",
-            updates={"last_error": err, "coding_duration_s": total_duration},
-        )
+        return _run_coding_phase(store, rec, run_dir, ws_dir, files, deps)
 
     if rec.phase == RunPhase.BUILD_CHECK:
         rep = deps.build_fn(ws_dir, run_dir / "BUILD_REPORT.json")
@@ -692,13 +283,7 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
     raise ValueError(f"Cannot advance automatically from phase '{rec.phase.value}'.")
 
 
-def run_until_gate(
-    store: RunStore,
-    run_id: str,
-    deps: PipelineDeps,
-    *,
-    max_steps: int = 24,
-) -> RunRecord:
+def run_until_gate(store: RunStore, run_id: str, deps: PipelineDeps, *, max_steps: int = 24) -> RunRecord:
     """Advance a run automatically until it reaches a human approval gate or terminal state."""
     rec = store.get_run(run_id)
     if rec is None:
@@ -743,7 +328,7 @@ def run_build_security_deploy(
         store.record_gate_decision(run_id, Gate.SECURITY_REVIEW.value, True, notes="Auto-passed after Studio iterate Semgrep check.")
         store.record_gate_decision(run_id, Gate.DEPLOY_REVIEW.value, True, notes="Authorized by Studio iterate request.")
         rec = store.transition(run_id, RunPhase.PR_REVIEW, note="Semgrep clean during Studio iteration; running PR stub.")
-        rec = step_pipeline(store, rec, deps)  # PR_REVIEW -> DEPLOY_REVIEW
+        rec = step_pipeline(store, rec, deps)
         rec = store.transition(run_id, RunPhase.DEPLOYING, note="Redeploying updated Studio build.")
-        rec = step_pipeline(store, rec, deps)  # DEPLOYING -> DEPLOYED, NEEDS_HUMAN_REVIEW, or FAILED
+        rec = step_pipeline(store, rec, deps)
     return rec

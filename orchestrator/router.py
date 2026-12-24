@@ -81,6 +81,7 @@ class ExecutionPlan(BaseModel):
     num_ctx: int
     phases: list[str]
     target_files: list[str]
+    manifest: list[str] = []
     verification_command: Literal["npm run build", "pytest", "static_check"]
     openhands_hook: dict[str, Any]
     model_warning: str | None = None
@@ -264,6 +265,12 @@ def build_plan_from_spec(
             "reason": "Routed to single-agent OpenCode loop.",
         }
     )
+    target_files = _extract_target_files(spec)
+    manifest: list[str] = []
+    if is_complex:
+        from orchestrator.phased_coder import build_file_manifest
+
+        manifest = build_file_manifest(corpus, spec.title, target_files=target_files)
     return ExecutionPlan(
         project_name=spec.title,
         complexity=complexity_label,
@@ -283,7 +290,8 @@ def build_plan_from_spec(
             "DEPLOYING",
             "DEPLOYED",
         ],
-        target_files=_extract_target_files(spec),
+        target_files=target_files,
+        manifest=manifest,
         verification_command=_choose_verification_command(spec),
         openhands_hook=openhands_hook,
         model_warning=model_warning,
