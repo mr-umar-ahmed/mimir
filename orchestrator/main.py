@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from adapters.opencode_runner import resolve_opencode_executable, run_opencode
@@ -38,6 +39,19 @@ from orchestrator.state import (
 )
 
 _MIMIR_ROOT = Path(__file__).resolve().parent.parent
+_CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
+_ARTIFACT_FILES: dict[str, str] = {
+    "spec": "SPEC.md",
+    "plan": "PLAN.json",
+    "build_report": "BUILD_REPORT.json",
+    "security_report": "SECURITY_REPORT.json",
+    "pr_review": "PR_REVIEW.json",
+    "deploy": "DEPLOY.json",
+}
+_MAX_ARTIFACT_READ_BYTES = 512 * 1024
 
 
 class CreateRunRequest(BaseModel):
@@ -161,6 +175,13 @@ def create_app(
             store.close()
 
     app = FastAPI(title="Mimir Orchestrator", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(_CORS_ORIGINS),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
+    )
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -285,6 +306,33 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         return _build_response(store, updated)
+
+    @app.get("/runs/{run_id}/artifacts/{artifact_name}", dependencies=[Depends(require_auth)])
+    def get_run_artifact(run_id: str, artifact_name: str) -> dict[str, str]:
+        store: RunStore = app.state.store
+        filename = _ARTIFACT_FILES.get(artifact_name)
+        if filename is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown artifact name.")
+        try:
+            rec = store.get_run(run_id)
+            if rec is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found.")
+            run_dir = resolve_run_dir(store.runs_root, rec.run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        target = run_dir / filename
+        if not target.exists() or target.is_symlink():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not available yet.")
+        resolved = target.resolve()
+        if not resolved.is_relative_to(run_dir.resolve()) or not resolved.is_file():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Artifact path outside run directory.")
+        if resolved.stat().st_size > _MAX_ARTIFACT_READ_BYTES:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Artifact exceeds 512 KB preview limit.")
+        return {
+            "name": artifact_name,
+            "filename": filename,
+            "content": resolved.read_text(encoding="utf-8", errors="replace"),
+        }
 
     @app.get("/runs/{run_id}/logs", dependencies=[Depends(require_auth)])
     def get_run_logs(run_id: str, limit: int = Query(default=200, ge=1, le=1000)) -> list[dict[str, Any]]:
