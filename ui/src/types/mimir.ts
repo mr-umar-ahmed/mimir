@@ -16,6 +16,7 @@ export type RunPhase =
 
 export type GateName = "SPEC_REVIEW" | "SECURITY_REVIEW" | "DEPLOY_REVIEW";
 export type DeployProvider = "auto" | "vercel" | "netlify";
+export type StyleSource = "auto" | "21st_dev" | "react_bits" | "spline";
 export type IteratePreset =
   | "improve_ui"
   | "improve_features"
@@ -30,7 +31,8 @@ export type ArtifactKey =
   | "security_report"
   | "pr_review"
   | "deploy"
-  | "phased_progress";
+  | "phased_progress"
+  | "ui_upgrade";
 
 export interface HealthStatus {
   status: string;
@@ -67,6 +69,8 @@ export interface RunSummary {
   estimated_dev_seconds_max: number | null;
   iteration_count: number;
   satisfied: boolean;
+  ui_upgraded: boolean;
+  ui_prompt_dismissed: boolean;
   model_warning?: string | null;
   backend_hosting?: string | null;
   local_commands?: string[];
@@ -99,6 +103,13 @@ export interface CreateRunPayload {
   max_retries?: number;
   allow_fallback_writes: boolean;
   deploy_provider: DeployProvider;
+}
+
+export interface UpgradeUIPayload {
+  accept: boolean;
+  spline_url?: string;
+  palette?: string;
+  style_source: StyleSource;
 }
 
 export interface HelperChatMessage {

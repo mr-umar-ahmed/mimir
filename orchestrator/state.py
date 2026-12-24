@@ -31,6 +31,8 @@ _ALLOWED_UPDATES = frozenset(
         "coding_started_at",
         "iteration_count",
         "satisfied",
+        "ui_upgraded",
+        "ui_prompt_dismissed",
     }
 )
 
@@ -97,6 +99,8 @@ class RunRecord(BaseModel):
     estimated_dev_seconds_max: int | None = None
     iteration_count: int = 0
     satisfied: bool = False
+    ui_upgraded: bool = False
+    ui_prompt_dismissed: bool = False
     created_at: str
     updated_at: str
 
@@ -187,6 +191,8 @@ class RunStore:
                     estimated_dev_seconds_max INTEGER,
                     iteration_count INTEGER NOT NULL DEFAULT 0,
                     satisfied INTEGER NOT NULL DEFAULT 0,
+                    ui_upgraded INTEGER NOT NULL DEFAULT 0,
+                    ui_prompt_dismissed INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -227,6 +233,8 @@ class RunStore:
                 ("estimated_dev_seconds_max", "INTEGER"),
                 ("iteration_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("satisfied", "INTEGER NOT NULL DEFAULT 0"),
+                ("ui_upgraded", "INTEGER NOT NULL DEFAULT 0"),
+                ("ui_prompt_dismissed", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_ddl}")
@@ -256,6 +264,8 @@ class RunStore:
             estimated_dev_seconds_max=row["estimated_dev_seconds_max"],
             iteration_count=int(row["iteration_count"] or 0),
             satisfied=bool(row["satisfied"]),
+            ui_upgraded=bool(row["ui_upgraded"]),
+            ui_prompt_dismissed=bool(row["ui_prompt_dismissed"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -286,8 +296,8 @@ class RunStore:
                     code_retries, build_retries, security_retries, max_retries,
                     allow_fallback_writes, execution_mode, deploy_provider, worktree_path,
                     estimated_dev_seconds_min, estimated_dev_seconds_max,
-                    iteration_count, satisfied, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                    iteration_count, satisfied, ui_upgraded, ui_prompt_dismissed, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
                 """,
                 (
                     safe_id,

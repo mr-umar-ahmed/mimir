@@ -7,6 +7,7 @@ import type {
   IteratePreset,
   RunLogEntry,
   RunSummary,
+  UpgradeUIPayload,
 } from "../types/mimir";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -115,6 +116,12 @@ export const mimirApi = {
     request<RunSummary>(
       `/runs/${encodeURIComponent(runId)}/satisfy`,
       { method: "POST", body: JSON.stringify({ satisfied }) },
+      token,
+    ),
+  upgradeUI: (runId: string, payload: UpgradeUIPayload, token?: string) =>
+    request<RunSummary>(
+      `/runs/${encodeURIComponent(runId)}/upgrade-ui`,
+      { method: "POST", body: JSON.stringify(payload) },
       token,
     ),
   helperChat: (runId: string, message: string, model: string | undefined, token?: string) =>

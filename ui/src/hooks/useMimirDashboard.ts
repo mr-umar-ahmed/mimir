@@ -9,6 +9,7 @@ import type {
   IteratePreset,
   RunLogEntry,
   RunSummary,
+  UpgradeUIPayload,
 } from "../types/mimir";
 
 const TOKEN_STORAGE_KEY = "mimir_api_token";
@@ -228,6 +229,33 @@ export function useMimirDashboard() {
     [token],
   );
 
+  const upgradeUI = useCallback(
+    async (runId: string, payload: UpgradeUIPayload) => {
+      setBusyAction(payload.accept ? "upgrade_ui" : "dismiss_ui");
+      setError(null);
+      setNotice(null);
+      try {
+        const updated = await mimirApi.upgradeUI(runId, payload, token);
+        setRuns((prev) => prev.map((r) => (r.run_id === updated.run_id ? updated : r)));
+        setArtifactCache({});
+        if (!payload.accept) {
+          setNotice(`Kept existing UI for ${runId}.`);
+        } else if (updated.phase === "DEPLOYED" && updated.deploy_url) {
+          setNotice(`UI upgraded and deployed to ${updated.deploy_url}.`);
+        } else {
+          setNotice(`UI upgrade finished at ${updated.phase}.`);
+        }
+        return updated;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "UI upgrade failed.");
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [token],
+  );
+
   return {
     token,
     setToken,
@@ -250,5 +278,6 @@ export function useMimirDashboard() {
     advanceRun,
     iterateRun,
     markSatisfied,
+    upgradeUI,
   };
 }

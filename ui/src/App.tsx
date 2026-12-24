@@ -10,6 +10,8 @@ import { PipelineStepper } from "./components/features/PipelineStepper";
 import { RunsSidebar } from "./components/features/RunsSidebar";
 import { SatisfactionBanner } from "./components/features/SatisfactionBanner";
 import { StudioIdeView } from "./components/features/StudioIdeView";
+import { UpgradeUiCard } from "./components/features/UpgradeUiCard";
+import { UpgradeUiModal } from "./components/features/UpgradeUiModal";
 import { useMimirDashboard } from "./hooks/useMimirDashboard";
 import { formatComplexityLabel } from "./types/mimir";
 
@@ -17,6 +19,7 @@ export function App() {
   const vm = useMimirDashboard();
   const [modalOpen, setModalOpen] = useState(false);
   const [tokenOpen, setTokenOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"pipeline" | "studio">("pipeline");
 
   return (
@@ -140,8 +143,15 @@ export function App() {
                     <span>
                       code {vm.selectedRun.code_retries}/{vm.selectedRun.max_retries}
                     </span>
-                    <span>
-                      build {vm.selectedRun.build_retries}/{vm.selectedRun.max_retries}
+                    <span
+                      title={
+                        vm.selectedRun.build_retries > vm.selectedRun.max_retries
+                          ? `${vm.selectedRun.build_retries} historical checks recorded`
+                          : undefined
+                      }
+                    >
+                      build {Math.min(vm.selectedRun.build_retries, vm.selectedRun.max_retries)}/{vm.selectedRun.max_retries}
+                      {vm.selectedRun.build_retries > vm.selectedRun.max_retries ? "+" : ""}
                     </span>
                     <span>
                       sec {vm.selectedRun.security_retries}/{vm.selectedRun.max_retries}
@@ -158,6 +168,18 @@ export function App() {
                   busy={vm.busyAction !== null}
                   onFinish={() => void vm.markSatisfied(vm.selectedRun!.run_id, true)}
                   onOpenStudio={() => setViewMode("studio")}
+                />
+
+                <UpgradeUiCard
+                  run={vm.selectedRun}
+                  busy={vm.busyAction !== null}
+                  onUpgrade={() => setUpgradeOpen(true)}
+                  onDismiss={() =>
+                    void vm.upgradeUI(vm.selectedRun!.run_id, {
+                      accept: false,
+                      style_source: "auto",
+                    })
+                  }
                 />
 
                 {vm.selectedRun.model_warning && (
@@ -215,6 +237,19 @@ export function App() {
         onClose={() => setModalOpen(false)}
         onSubmit={vm.createRun}
       />
+
+      {vm.selectedRun && (
+        <UpgradeUiModal
+          open={upgradeOpen}
+          busy={vm.busyAction === "upgrade_ui"}
+          runId={vm.selectedRun.run_id}
+          onClose={() => setUpgradeOpen(false)}
+          onSubmit={async (payload) => {
+            const updated = await vm.upgradeUI(vm.selectedRun!.run_id, payload);
+            return Boolean(updated);
+          }}
+        />
+      )}
     </div>
   );
 }
