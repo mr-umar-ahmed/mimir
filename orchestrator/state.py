@@ -22,7 +22,17 @@ _WIN_RESERVED = frozenset(
     | {f"LPT{i}" for i in range(1, 10)}
 )
 _ALLOWED_RETRY_COUNTERS = frozenset({"code_retries", "build_retries", "security_retries"})
-_ALLOWED_UPDATES = frozenset({"deploy_url", "last_error", "worktree_path"})
+_ALLOWED_UPDATES = frozenset(
+    {
+        "deploy_url",
+        "last_error",
+        "worktree_path",
+        "coding_duration_s",
+        "coding_started_at",
+        "iteration_count",
+        "satisfied",
+    }
+)
 
 
 class RunPhase(str, Enum):
@@ -53,10 +63,10 @@ ALLOWED_TRANSITIONS: dict[RunPhase, frozenset[RunPhase]] = {
     RunPhase.PR_REVIEW: frozenset({RunPhase.DEPLOY_REVIEW, RunPhase.FAILED}),
     RunPhase.DEPLOY_REVIEW: frozenset({RunPhase.DEPLOYING, RunPhase.REJECTED, RunPhase.FAILED}),
     RunPhase.DEPLOYING: frozenset({RunPhase.DEPLOYED, RunPhase.NEEDS_HUMAN_REVIEW, RunPhase.FAILED}),
-    RunPhase.DEPLOYED: frozenset(),
-    RunPhase.NEEDS_HUMAN_REVIEW: frozenset(),
-    RunPhase.FAILED: frozenset(),
-    RunPhase.REJECTED: frozenset(),
+    RunPhase.DEPLOYED: frozenset({RunPhase.CODING, RunPhase.BUILD_CHECK}),
+    RunPhase.NEEDS_HUMAN_REVIEW: frozenset({RunPhase.CODING, RunPhase.BUILD_CHECK}),
+    RunPhase.FAILED: frozenset({RunPhase.CODING, RunPhase.BUILD_CHECK}),
+    RunPhase.REJECTED: frozenset({RunPhase.CODING, RunPhase.BUILD_CHECK}),
 }
 
 
@@ -81,6 +91,12 @@ class RunRecord(BaseModel):
     worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
+    coding_duration_s: float | None = None
+    coding_started_at: str | None = None
+    estimated_dev_seconds_min: int | None = None
+    estimated_dev_seconds_max: int | None = None
+    iteration_count: int = 0
+    satisfied: bool = False
     created_at: str
     updated_at: str
 
@@ -165,6 +181,12 @@ class RunStore:
                     worktree_path TEXT,
                     deploy_url TEXT,
                     last_error TEXT,
+                    coding_duration_s REAL,
+                    coding_started_at TEXT,
+                    estimated_dev_seconds_min INTEGER,
+                    estimated_dev_seconds_max INTEGER,
+                    iteration_count INTEGER NOT NULL DEFAULT 0,
+                    satisfied INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -199,6 +221,12 @@ class RunStore:
                 ("execution_mode", "TEXT NOT NULL DEFAULT 'single_agent'"),
                 ("deploy_provider", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("worktree_path", "TEXT"),
+                ("coding_duration_s", "REAL"),
+                ("coding_started_at", "TEXT"),
+                ("estimated_dev_seconds_min", "INTEGER"),
+                ("estimated_dev_seconds_max", "INTEGER"),
+                ("iteration_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("satisfied", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_ddl}")
@@ -222,6 +250,12 @@ class RunStore:
             worktree_path=row["worktree_path"],
             deploy_url=row["deploy_url"],
             last_error=row["last_error"],
+            coding_duration_s=row["coding_duration_s"],
+            coding_started_at=row["coding_started_at"],
+            estimated_dev_seconds_min=row["estimated_dev_seconds_min"],
+            estimated_dev_seconds_max=row["estimated_dev_seconds_max"],
+            iteration_count=int(row["iteration_count"] or 0),
+            satisfied=bool(row["satisfied"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -239,6 +273,8 @@ class RunStore:
         execution_mode: str = "single_agent",
         deploy_provider: str = "auto",
         worktree_path: str | None = None,
+        estimated_dev_seconds_min: int | None = None,
+        estimated_dev_seconds_max: int | None = None,
     ) -> RunRecord:
         safe_id = validate_run_id(run_id)
         now = _utc_now()
@@ -248,8 +284,10 @@ class RunStore:
                 INSERT INTO runs (
                     run_id, project_name, phase, complexity, coder_model, router_model,
                     code_retries, build_retries, security_retries, max_retries,
-                    allow_fallback_writes, execution_mode, deploy_provider, worktree_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)
+                    allow_fallback_writes, execution_mode, deploy_provider, worktree_path,
+                    estimated_dev_seconds_min, estimated_dev_seconds_max,
+                    iteration_count, satisfied, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                 """,
                 (
                     safe_id,
@@ -263,6 +301,8 @@ class RunStore:
                     execution_mode,
                     deploy_provider,
                     worktree_path,
+                    estimated_dev_seconds_min,
+                    estimated_dev_seconds_max,
                     now,
                     now,
                 ),
@@ -420,6 +460,34 @@ class RunStore:
             }
             for r in rows
         ]
+
+    def update_fields(self, run_id: str, **updates: Any) -> RunRecord:
+        safe_id = validate_run_id(run_id)
+        for key in updates:
+            if key not in _ALLOWED_UPDATES:
+                raise ValueError(f"Unsupported run update field: {key}")
+        if not updates:
+            rec = self.get_run(safe_id)
+            if rec is None:
+                raise KeyError(f"Run not found: {safe_id}")
+            return rec
+        assignments = [f"{col} = ?" for col in updates] + ["updated_at = ?"]
+        params = list(updates.values()) + [_utc_now(), safe_id]
+        with self._lock, self._conn:
+            cur = self._conn.execute(f"UPDATE runs SET {', '.join(assignments)} WHERE run_id = ?", tuple(params))
+            if cur.rowcount == 0:
+                raise KeyError(f"Run not found: {safe_id}")
+        rec = self.get_run(safe_id)
+        assert rec is not None
+        return rec
+
+    def get_avg_coding_duration(self, coder_model: str) -> float | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT AVG(coding_duration_s) FROM runs WHERE coder_model = ? AND coding_duration_s IS NOT NULL AND coding_duration_s > 0",
+                (coder_model,),
+            ).fetchone()
+        return float(row[0]) if row and row[0] is not None else None
 
     def close(self) -> None:
         with self._lock:

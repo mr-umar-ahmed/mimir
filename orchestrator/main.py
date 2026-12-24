@@ -24,11 +24,13 @@ from orchestrator.gates import Gate, build_handoff_commands, next_phase_after_ga
 from orchestrator.pipeline import PipelineDeps, run_build_check, run_until_gate, step_pipeline
 from orchestrator.router import (
     build_plan_from_spec,
+    estimate_dev_seconds,
     list_ollama_models,
     prepare_complex_worktree,
     select_route,
     write_plan_file,
 )
+from orchestrator.studio import build_studio_router
 from orchestrator.state import (
     InvalidTransitionError,
     RunPhase,
@@ -89,6 +91,12 @@ class RunResponse(BaseModel):
     worktree_path: str | None = None
     deploy_url: str | None = None
     last_error: str | None = None
+    coding_duration_s: float | None = None
+    coding_started_at: str | None = None
+    estimated_dev_seconds_min: int | None = None
+    estimated_dev_seconds_max: int | None = None
+    iteration_count: int = 0
+    satisfied: bool = False
     artifacts: dict[str, str] = {}
     handoff_commands: list[str] = []
 
@@ -125,6 +133,12 @@ def _build_response(store: RunStore, rec: RunRecord) -> RunResponse:
         worktree_path=rec.worktree_path,
         deploy_url=rec.deploy_url,
         last_error=rec.last_error,
+        coding_duration_s=rec.coding_duration_s,
+        coding_started_at=rec.coding_started_at,
+        estimated_dev_seconds_min=rec.estimated_dev_seconds_min,
+        estimated_dev_seconds_max=rec.estimated_dev_seconds_max,
+        iteration_count=rec.iteration_count,
+        satisfied=rec.satisfied,
         artifacts=artifacts,
         handoff_commands=build_handoff_commands(workspace_dir),
     )
@@ -144,6 +158,7 @@ def create_app(
     netlify_deploy_fn: Callable[..., Any] | None = None,
     netlify_available_fn: Callable[[], bool] | None = None,
     worktree_fn: Callable[..., dict[str, str | None]] | None = None,
+    helper_chat_fn: Callable[..., str] | None = None,
     model_list_fn: Callable[[], list[str]] | None = None,
 ) -> FastAPI:
     resolved_db = db_path or (_MIMIR_ROOT / "mimir_state.db")
@@ -187,7 +202,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=list(_CORS_ORIGINS),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization"],
     )
 
@@ -243,6 +258,8 @@ def create_app(
             )
         write_plan_file(run_dir, plan)
 
+        avg_duration = store.get_avg_coding_duration(route.coder_model)
+        est_min, est_max = estimate_dev_seconds(plan.complexity_score, route.coder_model, avg_duration)
         store.create_run(
             run_id=safe_id,
             project_name=body.project_name,
@@ -254,6 +271,8 @@ def create_app(
             execution_mode=plan.execution_mode,
             deploy_provider=body.deploy_provider,
             worktree_path=plan.worktree_path,
+            estimated_dev_seconds_min=est_min,
+            estimated_dev_seconds_max=est_max,
         )
         rec = store.transition(
             safe_id,
@@ -355,6 +374,16 @@ def create_app(
         if rec is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found.")
         return store.get_logs(rec.run_id, limit=limit)
+
+    app.include_router(
+        build_studio_router(
+            get_store=lambda: app.state.store,
+            deps=deps,
+            require_auth=require_auth,
+            build_response=_build_response,
+            helper_chat_fn=helper_chat_fn,
+        )
+    )
 
     return app
 

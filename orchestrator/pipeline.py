@@ -6,7 +6,9 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -317,8 +319,11 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
     files = ["SPEC.md"] + (["PLAN.json"] if (ws_dir / "PLAN.json").exists() else [])
 
     if rec.phase == RunPhase.CODING:
+        started_at = rec.coding_started_at or datetime.now(timezone.utc).isoformat()
+        store.update_fields(rec.run_id, coding_started_at=started_at)
         extra = f"\nPrevious error to fix:\n{rec.last_error[:1000]}" if rec.last_error else ""
         prompt = load_prompt_template("coder", project_name=rec.project_name, extra_context=extra)
+        t0 = time.perf_counter()
         res = deps.opencode_fn(
             ws_dir,
             rec.coder_model,
@@ -327,12 +332,13 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
             auto_approve=True,
             allow_fallback_writes=rec.allow_fallback_writes,
         )
+        total_duration = round((rec.coding_duration_s or 0.0) + (time.perf_counter() - t0), 2)
         if res.succeeded:
             return store.transition(
                 rec.run_id,
                 RunPhase.BUILD_CHECK,
-                note=f"Coding succeeded ({len(getattr(res, 'changed_files', []))} file(s) changed).",
-                updates={"last_error": None},
+                note=f"Coding succeeded ({len(getattr(res, 'changed_files', []))} file(s) changed, {total_duration:.1f}s).",
+                updates={"last_error": None, "coding_duration_s": total_duration},
             )
         retries = store.increment_retry(rec.run_id, "code_retries")
         err = res.error or "OpenCode execution failed."
@@ -341,13 +347,13 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
                 rec.run_id,
                 RunPhase.NEEDS_HUMAN_REVIEW,
                 note=f"Coding retries exhausted ({retries}/{rec.max_retries}); needs human review.",
-                updates={"last_error": err},
+                updates={"last_error": err, "coding_duration_s": total_duration},
             )
         return store.transition(
             rec.run_id,
             RunPhase.CODING,
             note=f"Coding retry {retries}/{rec.max_retries}.",
-            updates={"last_error": err},
+            updates={"last_error": err, "coding_duration_s": total_duration},
         )
 
     if rec.phase == RunPhase.BUILD_CHECK:
@@ -392,6 +398,7 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
         report_path = run_dir / "SECURITY_REPORT.json"
         findings_text = report_path.read_text(encoding="utf-8")[:3000] if report_path.exists() else "[]"
         prompt = load_prompt_template("security_fixer", project_name=rec.project_name, findings_summary=findings_text)
+        t0 = time.perf_counter()
         res = deps.opencode_fn(
             ws_dir,
             rec.coder_model,
@@ -400,16 +407,22 @@ def step_pipeline(store: RunStore, rec: RunRecord, deps: PipelineDeps) -> RunRec
             auto_approve=True,
             allow_fallback_writes=rec.allow_fallback_writes,
         )
+        total_duration = round((rec.coding_duration_s or 0.0) + (time.perf_counter() - t0), 2)
         retries = store.increment_retry(rec.run_id, "security_retries")
         if not res.succeeded and retries >= rec.max_retries:
             return store.transition(
                 rec.run_id,
                 RunPhase.NEEDS_HUMAN_REVIEW,
                 note=f"Security fixer exhausted retries ({retries}/{rec.max_retries}); needs human review.",
-                updates={"last_error": res.error or "Security fixer failed."},
+                updates={"last_error": res.error or "Security fixer failed.", "coding_duration_s": total_duration},
             )
         next_phase = RunPhase.BUILD_CHECK if res.succeeded else RunPhase.SECURITY_SCAN
-        return store.transition(rec.run_id, next_phase, note=f"Security fix pass {retries}/{rec.max_retries} complete.")
+        return store.transition(
+            rec.run_id,
+            next_phase,
+            note=f"Security fix pass {retries}/{rec.max_retries} complete.",
+            updates={"coding_duration_s": total_duration},
+        )
 
     if rec.phase == RunPhase.PR_REVIEW:
         deps.pr_review_fn(ws_dir, run_dir / "PR_REVIEW.json", tools_dir=deps.tools_dir)
@@ -462,3 +475,20 @@ def run_until_gate(
         RunPhase.NEEDS_HUMAN_REVIEW,
         note=f"Pipeline reached safety step limit ({max_steps}); needs human review.",
     )
+
+
+def run_build_security_deploy(
+    store: RunStore,
+    run_id: str,
+    deps: PipelineDeps,
+) -> RunRecord:
+    """Run BUILD_CHECK -> SECURITY_SCAN (with bounded fixes) -> DEPLOY without pausing at review gates."""
+    rec = run_until_gate(store, run_id, deps)
+    if rec.phase == RunPhase.SECURITY_REVIEW:
+        store.record_gate_decision(run_id, Gate.SECURITY_REVIEW.value, True, notes="Auto-passed after Studio iterate Semgrep check.")
+        store.record_gate_decision(run_id, Gate.DEPLOY_REVIEW.value, True, notes="Authorized by Studio iterate request.")
+        rec = store.transition(run_id, RunPhase.PR_REVIEW, note="Semgrep clean during Studio iteration; running PR stub.")
+        rec = step_pipeline(store, rec, deps)  # PR_REVIEW -> DEPLOY_REVIEW
+        rec = store.transition(run_id, RunPhase.DEPLOYING, note="Redeploying updated Studio build.")
+        rec = step_pipeline(store, rec, deps)  # DEPLOYING -> DEPLOYED or FAILED
+    return rec

@@ -1,12 +1,15 @@
 import { useState } from "react";
-import { KeyRound, Plus, RefreshCw } from "lucide-react";
+import { Code2, KeyRound, Plus, RefreshCw } from "lucide-react";
 import { Badge } from "./components/ui/Badge";
 import { Button } from "./components/ui/Button";
 import { ArtifactTabs } from "./components/features/ArtifactTabs";
+import { EtaBadge } from "./components/features/EtaBadge";
 import { HandoffPanel } from "./components/features/HandoffPanel";
 import { NewRunModal } from "./components/features/NewRunModal";
 import { PipelineStepper } from "./components/features/PipelineStepper";
 import { RunsSidebar } from "./components/features/RunsSidebar";
+import { SatisfactionBanner } from "./components/features/SatisfactionBanner";
+import { StudioIdeView } from "./components/features/StudioIdeView";
 import { useMimirDashboard } from "./hooks/useMimirDashboard";
 import { formatComplexityLabel } from "./types/mimir";
 
@@ -14,6 +17,7 @@ export function App() {
   const vm = useMimirDashboard();
   const [modalOpen, setModalOpen] = useState(false);
   const [tokenOpen, setTokenOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"pipeline" | "studio">("pipeline");
 
   return (
     <div className="flex min-h-screen flex-col bg-[#09090B] text-[#F4F4F5]">
@@ -79,77 +83,105 @@ export function App() {
           runs={vm.runs}
           selectedRunId={vm.selectedRunId}
           loading={vm.loading}
-          onSelect={vm.setSelectedRunId}
+          onSelect={(id) => {
+            vm.setSelectedRunId(id);
+            setViewMode("pipeline");
+          }}
         />
 
-        <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto p-4 md:p-6">
-          {!vm.selectedRun ? (
-            <div className="flex flex-1 flex-col items-start justify-center rounded-md border border-[#26262C] bg-[#111114] p-8">
-              <h1 className="text-base font-semibold text-[#F4F4F5]">Operator workspace ready</h1>
-              <p className="mt-2 max-w-md text-xs leading-relaxed text-[#9CA3AF]">
-                Start a run by pasting research or spec markdown. Mimir validates SPEC.md, routes complexity into PLAN.json, and pauses at human approval gates before coding, PR review, and deployment.
-              </p>
-              <Button variant="primary" className="mt-4" onClick={() => setModalOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                <span>Create run</span>
-              </Button>
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="font-mono text-base font-semibold text-[#F4F4F5]">
-                      {vm.selectedRun.run_id}
-                    </h1>
-                    <Badge>{formatComplexityLabel(vm.selectedRun.complexity)}</Badge>
-                    {vm.selectedRun.allow_fallback_writes && (
-                      <Badge tone="warn">fallback writes on</Badge>
-                    )}
-                  </div>
-                  <p className="mt-1 text-xs text-[#9CA3AF]">
-                    {vm.selectedRun.project_name}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3 text-xs text-[#9CA3AF] tabular-nums">
-                  <span className="font-mono text-[#E4E4E7]">{vm.selectedRun.coder_model}</span>
-                  <span>
-                    code {vm.selectedRun.code_retries}/{vm.selectedRun.max_retries}
-                  </span>
-                  <span>
-                    build {vm.selectedRun.build_retries}/{vm.selectedRun.max_retries}
-                  </span>
-                  <span>
-                    sec {vm.selectedRun.security_retries}/{vm.selectedRun.max_retries}
-                  </span>
-                </div>
+        {vm.selectedRun && viewMode === "studio" ? (
+          <StudioIdeView
+            run={vm.selectedRun}
+            token={vm.token}
+            busyAction={vm.busyAction}
+            onBack={() => setViewMode("pipeline")}
+            onIterate={vm.iterateRun}
+          />
+        ) : (
+          <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto p-4 md:p-6">
+            {!vm.selectedRun ? (
+              <div className="flex flex-1 flex-col items-start justify-center rounded-md border border-[#26262C] bg-[#111114] p-8">
+                <h1 className="text-base font-semibold text-[#F4F4F5]">Operator workspace ready</h1>
+                <p className="mt-2 max-w-md text-xs leading-relaxed text-[#9CA3AF]">
+                  Start a run by pasting research or spec markdown. Mimir validates SPEC.md, routes complexity into PLAN.json, and pauses at human approval gates before coding, PR review, and deployment.
+                </p>
+                <Button variant="primary" className="mt-4" onClick={() => setModalOpen(true)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Create run</span>
+                </Button>
               </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h1 className="font-mono text-base font-semibold text-[#F4F4F5]">
+                        {vm.selectedRun.run_id}
+                      </h1>
+                      <Badge>{formatComplexityLabel(vm.selectedRun.complexity)}</Badge>
+                      <EtaBadge run={vm.selectedRun} />
+                      {vm.selectedRun.allow_fallback_writes && (
+                        <Badge tone="warn">fallback writes on</Badge>
+                      )}
+                      {vm.selectedRun.satisfied && (
+                        <Badge tone="ok">finished</Badge>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs text-[#9CA3AF]">
+                      {vm.selectedRun.project_name}
+                    </p>
+                  </div>
 
-              <PipelineStepper
-                run={vm.selectedRun}
-                busyAction={vm.busyAction}
-                onDecideGate={(id, gate, approved, notes) =>
-                  void vm.decideGate(id, gate, approved, notes)
-                }
-                onAdvance={(id) => void vm.advanceRun(id)}
-              />
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-[#9CA3AF] tabular-nums">
+                    <span className="font-mono text-[#E4E4E7]">{vm.selectedRun.coder_model}</span>
+                    <span>
+                      code {vm.selectedRun.code_retries}/{vm.selectedRun.max_retries}
+                    </span>
+                    <span>
+                      build {vm.selectedRun.build_retries}/{vm.selectedRun.max_retries}
+                    </span>
+                    <span>
+                      sec {vm.selectedRun.security_retries}/{vm.selectedRun.max_retries}
+                    </span>
+                    <Button variant="secondary" onClick={() => setViewMode("studio")}>
+                      <Code2 className="h-3.5 w-3.5" />
+                      <span>Open Studio IDE</span>
+                    </Button>
+                  </div>
+                </div>
 
-              <ArtifactTabs
-                run={vm.selectedRun}
-                activeTab={vm.activeTab}
-                artifactCache={vm.artifactCache}
-                logs={vm.logs}
-                onTabChange={vm.setActiveTab}
-              />
+                <SatisfactionBanner
+                  run={vm.selectedRun}
+                  busy={vm.busyAction !== null}
+                  onFinish={() => void vm.markSatisfied(vm.selectedRun!.run_id, true)}
+                  onOpenStudio={() => setViewMode("studio")}
+                />
 
-              <HandoffPanel
-                commands={vm.selectedRun.handoff_commands}
-                worktreePath={vm.selectedRun.worktree_path}
-              />
-            </>
-          )}
-        </main>
+                <PipelineStepper
+                  run={vm.selectedRun}
+                  busyAction={vm.busyAction}
+                  onDecideGate={(id, gate, approved, notes) =>
+                    void vm.decideGate(id, gate, approved, notes)
+                  }
+                  onAdvance={(id) => void vm.advanceRun(id)}
+                />
+
+                <ArtifactTabs
+                  run={vm.selectedRun}
+                  activeTab={vm.activeTab}
+                  artifactCache={vm.artifactCache}
+                  logs={vm.logs}
+                  onTabChange={vm.setActiveTab}
+                />
+
+                <HandoffPanel
+                  commands={vm.selectedRun.handoff_commands}
+                  worktreePath={vm.selectedRun.worktree_path}
+                />
+              </>
+            )}
+          </main>
+        )}
       </div>
 
       <NewRunModal

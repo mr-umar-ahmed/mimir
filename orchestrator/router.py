@@ -322,3 +322,31 @@ def prepare_complex_worktree(
         return {"worktree_branch": branch, "worktree_path": None, "status": "worktree_unavailable"}
 
     return {"worktree_branch": branch, "worktree_path": str(wt_path), "status": "worktree_ready"}
+
+
+def estimate_dev_seconds(
+    complexity_score: int,
+    coder_model: str,
+    historical_avg_s: float | None = None,
+) -> tuple[int, int]:
+    """Estimate CPU-only local generation duration range (min_s, max_s)."""
+    score = max(0, min(100, int(complexity_score)))
+    model_lower = (coder_model or "").lower()
+    if "32b" in model_lower:
+        model_factor = 3.2
+    elif "14b" in model_lower:
+        model_factor = 2.2
+    elif "7b" in model_lower:
+        model_factor = 1.6
+    else:
+        model_factor = 1.0
+
+    baseline_s = (35.0 + score * 2.1) * model_factor
+    if historical_avg_s is not None and historical_avg_s > 0:
+        blended = (baseline_s * 0.5) + (float(historical_avg_s) * 0.5)
+    else:
+        blended = baseline_s
+
+    min_s = max(15, int(round(blended * 0.75)))
+    max_s = max(min_s + 20, int(round(blended * 1.35)))
+    return min_s, max_s
