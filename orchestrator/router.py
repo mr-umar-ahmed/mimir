@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from adapters.research import SpecDocument
 from orchestrator.gates import build_handoff_commands
+from orchestrator.state import atomic_write_text, validate_run_id
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_CODER_MODEL = "qwen2.5-coder:3b"
@@ -39,6 +44,9 @@ _COMPLEX_KEYWORDS = (
 )
 
 
+_SAFE_REL_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.[A-Za-z0-9]{1,12}$")
+
+
 class RouteDecision(BaseModel):
     complexity: Literal["small", "complex"]
     coder_model: str
@@ -47,6 +55,22 @@ class RouteDecision(BaseModel):
     reason: str
     available_models: list[str] = []
     handoff_commands: list[str] = []
+
+
+class ExecutionPlan(BaseModel):
+    project_name: str
+    complexity: Literal["SIMPLE", "COMPLEX"]
+    complexity_score: int = Field(ge=0, le=100)
+    execution_mode: Literal["single_agent", "worktree_multi_agent_stub"]
+    coder_model: str
+    router_model: str
+    num_ctx: int
+    phases: list[str]
+    target_files: list[str]
+    verification_command: Literal["npm run build", "pytest", "static_check"]
+    openhands_hook: dict[str, Any]
+    worktree_branch: str | None = None
+    worktree_path: str | None = None
 
 
 def validate_ollama_url(url: str) -> str:
@@ -153,3 +177,148 @@ def select_route(
         available_models=models,
         handoff_commands=handoff,
     )
+
+
+def _extract_target_files(spec: SpecDocument) -> list[str]:
+    joined = "\n".join([spec.summary, *spec.goals, *spec.requirements, *spec.architecture])
+    found: list[str] = []
+    for raw in re.findall(r"`([^`\r\n]{1,120})`", joined):
+        candidate = raw.strip().replace("\\", "/")
+        if ".." in candidate or candidate.startswith("/") or ":" in candidate:
+            continue
+        if _SAFE_REL_FILE_RE.fullmatch(candidate) and candidate not in found:
+            found.append(candidate)
+    return found or ["index.html", "app.js"]
+
+
+def _choose_verification_command(spec: SpecDocument) -> Literal["npm run build", "pytest", "static_check"]:
+    text = " ".join([spec.summary, *spec.requirements, *spec.architecture]).lower()
+    if any(k in text for k in ("package.json", "vite", "next.js", "nextjs", "npm run build", "react")):
+        return "npm run build"
+    if any(k in text for k in ("pytest", "fastapi", "python")):
+        return "pytest"
+    return "static_check"
+
+
+def build_plan_from_spec(
+    spec: SpecDocument,
+    route: RouteDecision,
+    *,
+    worktree_branch: str | None = None,
+    worktree_path: str | None = None,
+) -> ExecutionPlan:
+    """Build a validated PLAN.json model from SPEC.md and routing decision."""
+    corpus = " ".join([spec.summary, *spec.goals, *spec.requirements, *spec.architecture]).lower()
+    hits = sum(1 for kw in _COMPLEX_KEYWORDS if kw in corpus)
+    score = 15 + hits * 15 + (20 if len(corpus) >= 6000 else 0) + (10 if len(spec.requirements) >= 5 else 0)
+    is_complex = route.complexity == "complex" or hits >= 2
+    if is_complex:
+        score = max(score, 60)
+    score = min(100, max(0, score))
+
+    complexity_label: Literal["SIMPLE", "COMPLEX"] = "COMPLEX" if is_complex else "SIMPLE"
+    mode: Literal["single_agent", "worktree_multi_agent_stub"] = (
+        "worktree_multi_agent_stub" if is_complex else "single_agent"
+    )
+    openhands_hook: dict[str, Any] = (
+        {
+            "enabled": False,
+            "status": "stubbed_no_docker",
+            "reason": "Docker unavailable locally; multi-agent OpenHands hook deferred to Phase 2+.",
+        }
+        if is_complex
+        else {
+            "enabled": False,
+            "status": "not_needed_simple_run",
+            "reason": "Routed to single-agent OpenCode loop.",
+        }
+    )
+    return ExecutionPlan(
+        project_name=spec.title,
+        complexity=complexity_label,
+        complexity_score=score,
+        execution_mode=mode,
+        coder_model=route.coder_model,
+        router_model=route.router_model,
+        num_ctx=route.num_ctx,
+        phases=[
+            "SPEC_REVIEW",
+            "CODING",
+            "BUILD_CHECK",
+            "SECURITY_SCAN",
+            "SECURITY_REVIEW",
+            "PR_REVIEW",
+            "DEPLOY_REVIEW",
+            "DEPLOYING",
+            "DEPLOYED",
+        ],
+        target_files=_extract_target_files(spec),
+        verification_command=_choose_verification_command(spec),
+        openhands_hook=openhands_hook,
+        worktree_branch=worktree_branch,
+        worktree_path=worktree_path,
+    )
+
+
+def write_plan_file(run_dir: Path, plan: ExecutionPlan) -> Path:
+    """Atomically write validated PLAN.json inside run_dir."""
+    plan_path = run_dir / "PLAN.json"
+    atomic_write_text(plan_path, plan.model_dump_json(indent=2))
+    return plan_path
+
+
+def prepare_complex_worktree(
+    run_dir: Path,
+    run_id: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str | None]:
+    """Create an isolated git worktree branch strictly inside run_dir for COMPLEX runs."""
+    safe_id = validate_run_id(run_id)
+    branch = f"mimir/{safe_id}"
+    resolved_run = run_dir.resolve()
+    ws_dir = (resolved_run / "workspace").resolve()
+    wt_root = (resolved_run / "worktrees").resolve()
+    wt_path = (wt_root / f"complex-{safe_id}").resolve()
+    if not ws_dir.is_relative_to(resolved_run) or not wt_path.is_relative_to(resolved_run):
+        raise ValueError("Worktree path escapes run directory.")
+
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    git_exe = shutil.which("git.exe") or shutil.which("git")
+    if not git_exe:
+        return {"worktree_branch": branch, "worktree_path": None, "status": "git_not_found"}
+
+    def _git(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return runner(
+            [git_exe, *args],
+            cwd=str(ws_dir),
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+
+    try:
+        if not (ws_dir / ".git").exists():
+            init_res = _git(["init", "-b", "main"])
+            if init_res.returncode != 0:
+                return {"worktree_branch": branch, "worktree_path": None, "status": "git_init_failed"}
+            _git(["add", "."])
+            commit_res = _git(
+                ["-c", "user.name=Mimir", "-c", "user.email=mimir@localhost", "commit", "--allow-empty", "-m", f"chore: init run {safe_id}"]
+            )
+            if commit_res.returncode != 0:
+                return {"worktree_branch": branch, "worktree_path": None, "status": "git_commit_failed"}
+        if wt_path.exists():
+            return {"worktree_branch": branch, "worktree_path": str(wt_path), "status": "worktree_exists"}
+        wt_res = _git(["worktree", "add", "-b", branch, str(wt_path), "HEAD"])
+        if wt_res.returncode != 0:
+            return {"worktree_branch": branch, "worktree_path": None, "status": "worktree_add_failed"}
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {"worktree_branch": branch, "worktree_path": None, "status": "worktree_unavailable"}
+
+    return {"worktree_branch": branch, "worktree_path": str(wt_path), "status": "worktree_ready"}
