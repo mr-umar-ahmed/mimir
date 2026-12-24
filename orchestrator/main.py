@@ -19,6 +19,7 @@ from adapters.opencode_runner import resolve_opencode_executable, run_opencode
 from adapters.pr_agent_runner import run_pr_agent_review
 from adapters.research import parse_research_to_spec, render_spec_markdown
 from adapters.security_runner import resolve_semgrep_executable, run_semgrep
+from adapters.tooling_hooks import check_optional_tools
 from adapters.vercel_runner import deploy_to_vercel, resolve_vercel_executable
 from orchestrator.gates import Gate, build_handoff_commands, next_phase_after_gate
 from orchestrator.phased_coder import run_phased_codegen
@@ -47,6 +48,8 @@ _MIMIR_ROOT = Path(__file__).resolve().parent.parent
 _CORS_ORIGINS = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
 )
 _ARTIFACT_FILES: dict[str, str] = {
     "spec": "SPEC.md",
@@ -278,6 +281,7 @@ def create_app(
             "netlify": resolve_netlify_executable(),
             "netlify_available": (netlify_available_fn or is_netlify_available)(),
             "pr_agent_repo_present": (resolved_tools / "pr-agent").exists(),
+            "optional_tools": [t.model_dump() for t in check_optional_tools(resolved_tools)],
         }
 
     @app.post("/runs", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])

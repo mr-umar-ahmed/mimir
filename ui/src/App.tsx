@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Code2, KeyRound, Plus, RefreshCw } from "lucide-react";
+import { Code2, KeyRound, Plus, RefreshCw, Wrench } from "lucide-react";
 import { Badge } from "./components/ui/Badge";
 import { Button } from "./components/ui/Button";
 import { ArtifactTabs } from "./components/features/ArtifactTabs";
@@ -10,6 +10,7 @@ import { PipelineStepper } from "./components/features/PipelineStepper";
 import { RunsSidebar } from "./components/features/RunsSidebar";
 import { SatisfactionBanner } from "./components/features/SatisfactionBanner";
 import { StudioIdeView } from "./components/features/StudioIdeView";
+import { ToolchainDrawer } from "./components/features/ToolchainDrawer";
 import { UpgradeUiCard } from "./components/features/UpgradeUiCard";
 import { UpgradeUiModal } from "./components/features/UpgradeUiModal";
 import { useMimirDashboard } from "./hooks/useMimirDashboard";
@@ -19,6 +20,7 @@ export function App() {
   const vm = useMimirDashboard();
   const [modalOpen, setModalOpen] = useState(false);
   const [tokenOpen, setTokenOpen] = useState(false);
+  const [toolchainOpen, setToolchainOpen] = useState(false);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"pipeline" | "studio">("pipeline");
 
@@ -39,6 +41,10 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          <Button variant="ghost" onClick={() => setToolchainOpen((v) => !v)}>
+            <Wrench className="h-3.5 w-3.5" />
+            <span>Toolchain</span>
+          </Button>
           <Button variant="ghost" onClick={() => setTokenOpen((v) => !v)}>
             <KeyRound className="h-3.5 w-3.5" />
             <span>{vm.token ? "Token set" : "API token"}</span>
@@ -53,6 +59,8 @@ export function App() {
           </Button>
         </div>
       </header>
+
+      <ToolchainDrawer open={toolchainOpen} health={vm.health} />
 
       {tokenOpen && (
         <div className="flex flex-wrap items-center gap-2 border-b border-[#26262C] bg-[#141418] px-4 py-2 text-xs">
@@ -97,6 +105,7 @@ export function App() {
             run={vm.selectedRun}
             token={vm.token}
             busyAction={vm.busyAction}
+            overlayOpen={modalOpen}
             onBack={() => setViewMode("pipeline")}
             onIterate={vm.iterateRun}
           />

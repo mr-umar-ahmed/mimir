@@ -12,6 +12,7 @@ interface StudioIdeViewProps {
   run: RunSummary;
   token: string;
   busyAction: string | null;
+  overlayOpen?: boolean;
   onBack: () => void;
   onIterate: (runId: string, preset: IteratePreset, instructions: string) => Promise<RunSummary | null>;
 }
@@ -20,6 +21,7 @@ export function StudioIdeView({
   run,
   token,
   busyAction,
+  overlayOpen = false,
   onBack,
   onIterate,
 }: StudioIdeViewProps) {
@@ -259,7 +261,7 @@ export function StudioIdeView({
           </section>
         </div>
 
-        {helperOpen && <AiHelperPanel run={run} token={token} />}
+        {helperOpen && <AiHelperPanel run={run} token={token} suspended={overlayOpen} />}
       </div>
     </div>
   );
