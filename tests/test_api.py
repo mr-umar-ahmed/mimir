@@ -1,0 +1,175 @@
+from pathlib import Path
+from fastapi.testclient import TestClient
+
+from adapters.opencode_runner import OpenCodeResult
+from adapters.pr_agent_runner import PRReviewReport
+from adapters.security_runner import SecurityFinding, SecurityReport
+from adapters.vercel_runner import DeployReport
+from orchestrator.main import create_app
+
+
+def _make_stub_app(tmp_path: Path, *, api_token: str | None = None, findings: list[SecurityFinding] | None = None, coding_ok: bool = True):
+    def fake_opencode(workspace_dir: Path, model: str, prompt: str, **kwargs):
+        (workspace_dir / "index.html").write_text("<h1>Hello</h1>", encoding="utf-8")
+        return OpenCodeResult(
+            succeeded=coding_ok,
+            command=["opencode.cmd", "run"],
+            exit_code=0 if coding_ok else 1,
+            model=model,
+            events=[],
+            error=None if coding_ok else "simulated failure",
+        )
+
+    call_count = {"sec": 0}
+
+    def fake_security(workspace_dir: Path, report_path: Path, **kwargs):
+        call_count["sec"] += 1
+        active_findings = (findings or []) if call_count["sec"] == 1 else []
+        rep = SecurityReport(
+            passed=len(active_findings) == 0,
+            config="auto",
+            findings=active_findings,
+            severity_counts={"ERROR": len(active_findings)} if active_findings else {},
+            errors=[],
+        )
+        report_path.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+        return rep
+
+    def fake_pr(workspace_dir: Path, report_path: Path, **kwargs):
+        rep = PRReviewReport(
+            status="stubbed_phase2_ready",
+            repo_present=True,
+            has_git_diff=False,
+            recommended_command="python -m pr_agent.cli",
+            summary="Phase 2 PR-Agent stub",
+        )
+        report_path.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+        return rep
+
+    def fake_deploy(workspace_dir: Path, report_path: Path, *, deploy_approved: bool, **kwargs):
+        assert deploy_approved is True
+        rep = DeployReport(
+            succeeded=True,
+            exit_code=0,
+            live_url="https://mimir-test.vercel.app",
+            command=["vercel.cmd", "--prod", "--yes"],
+        )
+        report_path.write_text(rep.model_dump_json(indent=2), encoding="utf-8")
+        return rep
+
+    return create_app(
+        db_path=tmp_path / "mimir.db",
+        runs_root=tmp_path / "runs",
+        tools_dir=tmp_path / "tools",
+        api_token=api_token,
+        opencode_fn=fake_opencode,
+        security_fn=fake_security,
+        pr_review_fn=fake_pr,
+        deploy_fn=fake_deploy,
+        model_list_fn=lambda: ["qwen2.5-coder:3b", "llama3.2:1b"],
+    )
+
+
+def test_full_happy_path_through_all_three_gates(tmp_path: Path) -> None:
+    app = _make_stub_app(tmp_path)
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+
+        created = client.post(
+            "/runs",
+            json={
+                "run_id": "happy-001",
+                "project_name": "Static Notes",
+                "research_input": "Build a static markdown notes app using vanilla JS and localStorage.",
+            },
+        )
+        assert created.status_code == 201
+        assert created.json()["phase"] == "SPEC_REVIEW"
+        assert any("zed " in c for c in created.json()["handoff_commands"])
+
+        # Wrong gate rejected with 409
+        bad_gate = client.post(
+            "/runs/happy-001/approve",
+            json={"gate": "DEPLOY_REVIEW", "approved": True},
+        )
+        assert bad_gate.status_code == 409
+
+        # Cannot advance while waiting on SPEC_REVIEW
+        assert client.post("/runs/happy-001/advance").status_code == 409
+
+        # Gate 1: SPEC_REVIEW -> CODING
+        assert client.post("/runs/happy-001/approve", json={"gate": "SPEC_REVIEW", "approved": True}).json()["phase"] == "CODING"
+        # Advance CODING -> SECURITY_SCAN
+        assert client.post("/runs/happy-001/advance").json()["phase"] == "SECURITY_SCAN"
+        # Advance SECURITY_SCAN -> SECURITY_REVIEW
+        assert client.post("/runs/happy-001/advance").json()["phase"] == "SECURITY_REVIEW"
+        # Gate 2: SECURITY_REVIEW -> PR_REVIEW
+        assert client.post("/runs/happy-001/approve", json={"gate": "SECURITY_REVIEW", "approved": True}).json()["phase"] == "PR_REVIEW"
+        # Advance PR_REVIEW -> DEPLOY_REVIEW
+        assert client.post("/runs/happy-001/advance").json()["phase"] == "DEPLOY_REVIEW"
+        # Must NOT deploy while waiting on DEPLOY_REVIEW
+        assert client.post("/runs/happy-001/advance").status_code == 409
+        # Gate 3: DEPLOY_REVIEW -> DEPLOYING
+        assert client.post("/runs/happy-001/approve", json={"gate": "DEPLOY_REVIEW", "approved": True}).json()["phase"] == "DEPLOYING"
+        # Advance DEPLOYING -> DEPLOYED
+        final = client.post("/runs/happy-001/advance")
+        assert final.status_code == 200
+        assert final.json()["phase"] == "DEPLOYED"
+        assert final.json()["deploy_url"] == "https://mimir-test.vercel.app"
+
+        logs = client.get("/runs/happy-001/logs")
+        assert logs.status_code == 200
+        assert len(logs.json()) >= 5
+
+
+def test_security_findings_trigger_fix_retry_then_review(tmp_path: Path) -> None:
+    finding = SecurityFinding(
+        check_id="js.xss.innerhtml",
+        path="index.html",
+        line=1,
+        severity="ERROR",
+        message="Avoid innerHTML",
+    )
+    app = _make_stub_app(tmp_path, findings=[finding])
+    with TestClient(app) as client:
+        client.post(
+            "/runs",
+            json={"run_id": "sec-001", "project_name": "XSS Check", "research_input": "Small web app."},
+        )
+        client.post("/runs/sec-001/approve", json={"gate": "SPEC_REVIEW", "approved": True})
+        client.post("/runs/sec-001/advance")  # CODING -> SECURITY_SCAN
+        after_scan = client.post("/runs/sec-001/advance")  # SECURITY_SCAN -> SECURITY_FIX
+        assert after_scan.json()["phase"] == "SECURITY_FIX"
+        after_fix = client.post("/runs/sec-001/advance")  # SECURITY_FIX -> SECURITY_SCAN
+        assert after_fix.json()["phase"] == "SECURITY_SCAN"
+        assert after_fix.json()["security_retries"] == 1
+        after_rescan = client.post("/runs/sec-001/advance")  # clean -> SECURITY_REVIEW
+        assert after_rescan.json()["phase"] == "SECURITY_REVIEW"
+
+
+def test_coding_failure_stops_at_max_retries(tmp_path: Path) -> None:
+    app = _make_stub_app(tmp_path, coding_ok=False)
+    with TestClient(app) as client:
+        client.post(
+            "/runs",
+            json={"run_id": "fail-001", "project_name": "Fails", "research_input": "Small app.", "max_retries": 2},
+        )
+        client.post("/runs/fail-001/approve", json={"gate": "SPEC_REVIEW", "approved": True})
+        assert client.post("/runs/fail-001/advance").json()["phase"] == "CODING"  # retry 1
+        failed = client.post("/runs/fail-001/advance")  # retry 2 == max -> FAILED
+        assert failed.json()["phase"] == "FAILED"
+
+
+def test_optional_api_token_and_invalid_run_id(tmp_path: Path) -> None:
+    app = _make_stub_app(tmp_path, api_token="test-token-value")
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/runs").status_code == 401
+        headers = {"Authorization": "Bearer test-token-value"}
+        assert client.get("/runs", headers=headers).status_code == 200
+        bad = client.post(
+            "/runs",
+            headers=headers,
+            json={"run_id": "CON", "project_name": "Bad", "research_input": "hello"},
+        )
+        assert bad.status_code in (400, 422)

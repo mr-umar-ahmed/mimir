@@ -1,0 +1,160 @@
+import json
+import subprocess
+from pathlib import Path
+import pytest
+
+from adapters.opencode_runner import (
+    build_opencode_command,
+    load_prompt_template,
+    parse_opencode_ndjson,
+    run_opencode,
+)
+from adapters.pr_agent_runner import run_pr_agent_review
+from adapters.security_runner import run_semgrep, validate_semgrep_config
+from adapters.vercel_runner import deploy_to_vercel, extract_deployment_url
+
+
+def test_build_opencode_command_uses_v2_flags_and_blocks_escape(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "SPEC.md").write_text("# Spec", encoding="utf-8")
+
+    cmd = build_opencode_command(
+        "opencode.cmd",
+        "qwen2.5-coder:3b",
+        "Implement app",
+        ws,
+        files=["SPEC.md"],
+        auto_approve=True,
+        standalone=True,
+    )
+    assert cmd[:6] == ["opencode.cmd", "run", "--model", "ollama/qwen2.5-coder:3b", "--format", "json"]
+    assert "--archived" in cmd
+    assert "--standalone" in cmd
+    assert "--auto" in cmd
+    assert "--file" in cmd
+
+    with pytest.raises(ValueError):
+        build_opencode_command("opencode.cmd", "qwen2.5-coder:3b", "x", ws, files=["../secret.env"])
+
+
+def test_load_prompt_template_rejects_traversal() -> None:
+    with pytest.raises(ValueError):
+        load_prompt_template("../secrets")
+
+
+def test_parse_opencode_ndjson_handles_mixed_lines() -> None:
+    out = '{"type":"text","text":"ok"}\nnot-json-warning\n{"type":"done","exit":0}\n'
+    events = parse_opencode_ndjson(out)
+    assert len(events) == 2
+    assert events[0]["type"] == "text"
+    assert events[1]["type"] == "done"
+
+
+def test_run_opencode_uses_shell_false_and_handles_missing_binary(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    seen: dict = {}
+
+    def fake_run(args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(args, 0, stdout='{"type":"text","text":"done"}\n', stderr="")
+
+    res = run_opencode(ws, "qwen2.5-coder:3b", "Build MVP", executable="opencode.cmd", runner=fake_run)
+    assert res.succeeded is True
+    assert seen["kwargs"]["shell"] is False
+    assert seen["kwargs"]["cwd"] == str(ws.resolve())
+
+    def missing_run(args, **kwargs):
+        raise FileNotFoundError("opencode missing")
+
+    missing = run_opencode(ws, "qwen2.5-coder:3b", "Build MVP", executable="opencode.cmd", runner=missing_run)
+    assert missing.succeeded is False
+    assert "not found" in (missing.error or "").lower()
+
+
+def test_validate_semgrep_config_blocks_urls_and_injection(tmp_path: Path) -> None:
+    assert validate_semgrep_config("auto", tmp_path) == "auto"
+    assert validate_semgrep_config("p/python", tmp_path) == "p/python"
+    with pytest.raises(ValueError):
+        validate_semgrep_config("https://evil.example/rules.yml", tmp_path)
+    with pytest.raises(ValueError):
+        validate_semgrep_config("auto && whoami", tmp_path)
+    with pytest.raises(ValueError):
+        validate_semgrep_config("../outside.yml", tmp_path)
+
+
+def test_run_semgrep_normalizes_json_report(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    report_path = tmp_path / "SECURITY_REPORT.json"
+    payload = {
+        "version": "1.190.0",
+        "results": [
+            {
+                "check_id": "python.lang.security.audit.eval",
+                "path": "app.py",
+                "start": {"line": 12},
+                "extra": {"severity": "ERROR", "message": "Avoid eval()"},
+            }
+        ],
+        "errors": [],
+    }
+
+    def fake_run(args, **kwargs):
+        assert kwargs["shell"] is False
+        assert "--json" in args
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+
+    report = run_semgrep(ws, report_path, config="p/python", executable="semgrep.exe", runner=fake_run)
+    assert report.passed is False
+    assert report.severity_counts["ERROR"] == 1
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["findings"][0]["check_id"] == "python.lang.security.audit.eval"
+
+
+def test_pr_agent_stub_writes_report_without_network(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    tools = tmp_path / "tools"
+    (tools / "pr-agent").mkdir(parents=True)
+    report_path = tmp_path / "PR_REVIEW.json"
+
+    def fail_if_called(args, **kwargs):
+        raise AssertionError("No git/network call expected without .git directory")
+
+    report = run_pr_agent_review(ws, report_path, tools_dir=tools, runner=fail_if_called)
+    assert report.status == "skipped_no_git_repo"
+    assert report.repo_present is True
+    assert report.repo_url == "https://github.com/mr-umar-ahmed/mimir.git"
+    assert "https://github.com/mr-umar-ahmed/mimir/pull/" in report.recommended_command
+    assert report_path.exists()
+
+
+def test_vercel_runner_refuses_unapproved_deploy_and_extracts_https_url(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    report_path = tmp_path / "DEPLOY.json"
+
+    with pytest.raises(PermissionError):
+        deploy_to_vercel(ws, report_path, deploy_approved=False, executable="vercel.cmd")
+
+    assert extract_deployment_url("http://insecure.vercel.app\n") is None
+    assert extract_deployment_url("Production: https://mimir-demo-123.vercel.app\n") == "https://mimir-demo-123.vercel.app"
+
+    def fake_run(args, **kwargs):
+        assert kwargs["shell"] is False
+        assert args == ["vercel.cmd", "--prod", "--yes"]
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            stdout="Aliased: https://mimir-demo-123.vercel.app\n",
+            stderr="",
+        )
+
+    report = deploy_to_vercel(ws, report_path, deploy_approved=True, executable="vercel.cmd", runner=fake_run)
+    assert report.succeeded is True
+    assert report.live_url == "https://mimir-demo-123.vercel.app"
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["live_url"] == "https://mimir-demo-123.vercel.app"
